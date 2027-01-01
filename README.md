@@ -130,7 +130,9 @@ CGO_ENABLED=0 go build -trimpath -o bin/vane-daemon ./cmd/vane-daemon
 ### 3. Wails 桌面版 `vane-desktop`
 
 ```bash
-# Windows
+# Windows（必须带 -H windowsgui，否则会弹出终端黑窗；也可直接运行 scripts\build-windows.ps1）
+& scripts\build-windows.ps1
+# 等价手动命令：
 CGO_ENABLED=0 go build -trimpath -ldflags "-H windowsgui -s -w" -o bin/vane-desktop.exe ./cmd/vane-desktop
 
 # Linux（purego：无需编译期 GTK/WebKit 头文件，运行时加载系统 WebKitGTK）
