@@ -62,6 +62,22 @@ Vane/
 
 > Windows 上运行 `go test -race` 需要 C 编译器，可安装 LLVM/Clang 后设置 `CC=clang CGO_ENABLED=1`（仅 race 测试使用，构建产物仍是 `CGO_ENABLED=0`）。
 
+### 本地工作区工具链（`.tools/`，已 gitignore）
+
+本机验证时使用的 Go 工具链、模块缓存与构建缓存全部位于仓库目录内，不写入工作区外：
+
+```powershell
+$env:Path = "$PWD\.tools\go\bin;$env:Path"
+$env:GOPATH = "$PWD\.tools\gopath"
+$env:GOMODCACHE = "$PWD\.tools\gopath\pkg\mod"
+$env:GOCACHE = "$PWD\.tools\gocache"
+$env:GOTELEMETRY = "off"
+$env:APPDATA = "$PWD\.tools\config"   # 让 Go 遥测数据也落在工作区内
+go build ./...
+```
+
+`.tools/` 与 `bin/` 均不纳入 Git；新环境按上文安装 Go 后即可直接构建。
+
 ---
 
 ## 构建与运行

@@ -1,3 +1,6 @@
+# workspace-local toolchain / caches (kept inside the repo folder, not committed)
+/.tools/
+
 # build outputs
 /bin/
 /dist/
