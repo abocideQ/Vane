@@ -25,7 +25,6 @@ import (
 	"github.com/makiuchi-d/gozxing"
 	"github.com/makiuchi-d/gozxing/qrcode"
 
-	"vane/core/mihomo"
 	"vane/core/mode"
 	"vane/core/platform"
 	"vane/core/store"
@@ -306,7 +305,7 @@ func TestHTTPAPIPipelineWithoutKernel(t *testing.T) {
 	for _, want := range []string{
 		"mode: rule",
 		"DOMAIN-SUFFIX,amazon.com,US",
-		"PROCESS-NAME,my-custom-tunnel.exe,DIRECT",
+		"PROCESS-NAME," + winProcOrLin("my-custom-tunnel.exe", "my-custom-tunnel") + ",DIRECT",
 		"+.custom.test",
 		"US 洛杉矶 01",
 		"香港 IPLC 01",
@@ -993,28 +992,6 @@ func TestPowerMasterSwitch(t *testing.T) {
 	plat.tunReady = false
 	app := newTestApp(t, plat)
 
-	// Wire a mock mihomo controller so SetPower / SetMode / SetTakeover work end-to-end.
-	ctrlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch {
-		case r.URL.Path == "/version":
-			_, _ = w.Write([]byte(`{"version":"v1.19.test"}`))
-		case r.URL.Path == "/connections":
-			_, _ = w.Write([]byte(`{"connections":[]}`))
-		case strings.HasPrefix(r.URL.Path, "/proxies/"):
-			w.WriteHeader(http.StatusNoContent)
-		case r.URL.Path == "/configs":
-			w.WriteHeader(http.StatusNoContent)
-		default:
-			w.WriteHeader(http.StatusOK)
-		}
-	}))
-	defer ctrlSrv.Close()
-	ctrlAddr := strings.TrimPrefix(ctrlSrv.URL, "http://")
-	app.mihomoClient = mihomo.NewClient(ctrlAddr, "")
-	app.mihomoMgr = mihomo.NewManager("", app.workDir, app.runtimePath, ctrlAddr, "")
-	app.modeSw = mode.NewSwitcher(app.mihomoClient, func() map[string]bool { return nil }, nil, mode.Smart)
-
 	// Without a running kernel, enabling power must fail cleanly.
 	c := newAPIClient(t, app)
 	code, _ := c.req("PUT", "/api/power", map[string]bool{"enabled": true})
@@ -1022,8 +999,8 @@ func TestPowerMasterSwitch(t *testing.T) {
 		t.Fatalf("expected 409 when kernel is not running, got %d", code)
 	}
 
-	// Simulate kernel running by starting a harmless sleep-less stub? Instead,
-	// test the direct off->remember->on state transitions via app settings + SetPower(false).
+	// Simulate active system proxy takeover, then turn master switch OFF:
+	// it must restore the system proxy, switch to port_only + direct and remember LastTakeover.
 	app.mu.Lock()
 	app.settings.Takeover = store.TakeoverSystemProxy
 	app.settings.Mode = string(mode.Global)
