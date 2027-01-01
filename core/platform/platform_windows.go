@@ -21,12 +21,14 @@ type windowsPlatform struct{}
 
 func (windowsPlatform) Name() string { return "windows" }
 
-// HideConsole hides the console window of a child process on Windows.
+// HideConsole hides the console window of a child process on Windows and
+// prevents Windows from allocating a new console for CUI children (e.g. mihomo).
 func HideConsole(cmd *exec.Cmd) {
 	if cmd.SysProcAttr == nil {
 		cmd.SysProcAttr = &syscall.SysProcAttr{}
 	}
 	cmd.SysProcAttr.HideWindow = true
+	cmd.SysProcAttr.CreationFlags |= windows.CREATE_NO_WINDOW
 }
 
 const (
@@ -158,18 +160,30 @@ func (windowsPlatform) RequestElevation() error {
 	if err != nil {
 		return err
 	}
-	quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
-	script := "Start-Process -Verb RunAs -FilePath " + quote(exe)
-	if len(os.Args) > 1 {
-		args := make([]string, 0, len(os.Args)-1)
-		for _, a := range os.Args[1:] {
-			args = append(args, quote(a))
-		}
-		script += " -ArgumentList @(" + strings.Join(args, ",") + ")"
+	verbPtr, err := windows.UTF16PtrFromString("runas")
+	if err != nil {
+		return err
 	}
-	cmd := exec.Command("powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", script)
-	HideConsole(cmd)
-	return cmd.Run()
+	exePtr, err := windows.UTF16PtrFromString(exe)
+	if err != nil {
+		return err
+	}
+	var argsPtr *uint16
+	if len(os.Args) > 1 {
+		escaped := make([]string, 0, len(os.Args)-1)
+		for _, a := range os.Args[1:] {
+			escaped = append(escaped, syscall.EscapeArg(a))
+		}
+		argsPtr, err = windows.UTF16PtrFromString(strings.Join(escaped, " "))
+		if err != nil {
+			return err
+		}
+	}
+	var dirPtr *uint16
+	if cwd, err := os.Getwd(); err == nil && cwd != "" {
+		dirPtr, _ = windows.UTF16PtrFromString(cwd)
+	}
+	return windows.ShellExecute(0, verbPtr, exePtr, argsPtr, dirPtr, windows.SW_SHOWNORMAL)
 }
 
 const runKeyPath = `Software\Microsoft\Windows\CurrentVersion\Run`

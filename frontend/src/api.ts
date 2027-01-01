@@ -29,6 +29,7 @@ export interface KernelStatus {
 export interface Status {
   version: string
   platform: string
+  powered: boolean
   mode: Mode
   takeover: Takeover
   settings: Settings
@@ -153,8 +154,15 @@ export interface SwitchResult {
   disconnectMs: number
 }
 
+export interface PowerResult {
+  powered: boolean
+  mode: Mode
+  takeover: Takeover
+  note?: string
+}
+
 export interface VaneEvent {
-  type: 'traffic' | 'learning' | 'log' | 'mode' | 'status' | 'node' | 'override' | 'settings' | 'takeover' | string
+  type: 'traffic' | 'learning' | 'log' | 'mode' | 'power' | 'status' | 'node' | 'override' | 'settings' | 'takeover' | string
   data: any
 }
 

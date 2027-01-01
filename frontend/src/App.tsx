@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { api, wsURL, Status, LearningEntry, VaneEvent } from './api'
-import { Icon, IconName, Spinner } from './components/ui'
+import { Icon, IconName, Spinner, VaneLogo } from './components/ui'
 import HomeView from './views/HomeView'
 import NodesView from './views/NodesView'
 import GuardView from './views/GuardView'
@@ -96,7 +96,7 @@ export default function App() {
             setTraffic({ up: e.data.up || 0, down: e.data.down || 0 })
           } else if (e.type === 'learning') {
             setLearning((prev) => [e.data as LearningEntry, ...prev].slice(0, 150))
-          } else if (['mode', 'status', 'node', 'override', 'settings', 'takeover'].includes(e.type)) {
+          } else if (['mode', 'power', 'status', 'node', 'override', 'settings', 'takeover'].includes(e.type)) {
             refreshStatus()
           }
         } catch {
@@ -143,9 +143,7 @@ export default function App() {
       >
         <div className={`mb-8 flex items-center ${collapsed ? 'justify-center' : 'justify-between px-2'}`}>
           <div className="flex items-center gap-2.5">
-            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-g-accent text-g-onAccent">
-              <Icon name="zap" className="h-4 w-4" />
-            </div>
+            <VaneLogo className="h-8 w-8 shrink-0" />
             {!collapsed && <span className="text-[19px] font-medium tracking-tight text-g-text">Vane</span>}
           </div>
           {!collapsed && (
@@ -215,9 +213,7 @@ export default function App() {
         {/* Minimal mobile header */}
         <header className="sticky top-0 z-30 flex items-center justify-between bg-g-bg/95 px-4 py-3 backdrop-blur md:hidden">
           <div className="flex items-center gap-2.5">
-            <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-g-accent text-g-onAccent">
-              <Icon name="zap" className="h-3.5 w-3.5" />
-            </div>
+            <VaneLogo className="h-7 w-7 shrink-0" />
             <span className="text-[15px] font-medium tracking-tight">Vane</span>
             <span className="text-g-dim">/</span>
             <span className="text-sm text-g-muted">{currentNav.label}</span>
@@ -250,7 +246,7 @@ export default function App() {
       </div>
 
       {/* Mobile bottom navigation */}
-      <nav className="fixed inset-x-0 bottom-0 z-40 border-t border-white/[0.06] bg-g-surface pb-[env(safe-area-inset-bottom)] md:hidden">
+      <nav className="fixed inset-x-0 bottom-0 z-40 border-t border-white/[0.08] bg-[#0a0a0a] pb-[env(safe-area-inset-bottom)] md:hidden">
         <div className="flex items-center justify-around py-1.5">
           {NAV.map((item) => {
             const active = view === item.key
@@ -276,7 +272,7 @@ export default function App() {
       {toast && (
         <div className="pointer-events-none fixed inset-x-0 bottom-24 z-[60] flex justify-center px-4 md:bottom-8">
           <div
-            className={`animate-toast-in flex max-w-md items-center gap-2.5 rounded-2xl bg-g-surface2 px-4 py-3 text-sm shadow-xl shadow-black/40 ${
+            className={`animate-toast-in flex max-w-md items-center gap-2.5 rounded-2xl border border-white/[0.12] bg-[#141414] px-4 py-3 text-sm shadow-xl shadow-black/60 ${
               toast.kind === 'error' ? 'text-g-red' : toast.kind === 'success' ? 'text-g-green' : 'text-g-text'
             }`}
           >

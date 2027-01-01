@@ -4,7 +4,20 @@ import { Icon, Modal, Segmented, Spinner } from '../components/ui'
 import type { Notify } from '../App'
 
 type DelayState = { state: 'testing' | 'ok' | 'fail'; delay?: number }
-type AddTab = 'url' | 'paste' | 'file'
+type AddTab = 'url' | 'paste' | 'file' | 'qr'
+
+function isHTTPURL(s: string): boolean {
+  return /^https?:\/\//i.test(s.trim())
+}
+
+function readFileAsDataURL(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result || ''))
+    reader.onerror = () => reject(reader.error || new Error('读取图片失败'))
+    reader.readAsDataURL(file)
+  })
+}
 
 export default function NodesView({
   status,
@@ -23,6 +36,11 @@ export default function NodesView({
   const [url, setUrl] = useState('')
   const [name, setName] = useState('')
   const [content, setContent] = useState('')
+  const [qrText, setQrText] = useState('')
+  const [qrPreview, setQrPreview] = useState('')
+  const [qrFileName, setQrFileName] = useState('')
+  const [qrLoading, setQrLoading] = useState(false)
+  const [qrError, setQrError] = useState('')
   const [adding, setAdding] = useState(false)
   const [busySub, setBusySub] = useState<string | null>(null)
   const [delSub, setDelSub] = useState<string | null>(null)
@@ -65,7 +83,52 @@ export default function NodesView({
     setUrl('')
     setName('')
     setContent('')
+    setQrText('')
+    setQrPreview('')
+    setQrFileName('')
+    setQrLoading(false)
+    setQrError('')
     if (fileRef.current) fileRef.current.value = ''
+  }
+
+  const handleQRFile = async (file: File | null) => {
+    if (!file) return
+    const lower = file.name.toLowerCase()
+    const okType = file.type === 'image/png' || file.type === 'image/jpeg' || file.type === 'image/gif' || /\.(png|jpe?g|gif)$/.test(lower)
+    if (!okType) {
+      const msg = '仅支持 PNG / JPG / GIF 二维码图片'
+      setQrError(msg)
+      notify(msg, 'error')
+      return
+    }
+    if (file.size > 8 * 1024 * 1024) {
+      const msg = '图片过大，请选择 8MB 以内的二维码图片'
+      setQrError(msg)
+      notify(msg, 'error')
+      return
+    }
+    setQrError('')
+    setQrLoading(true)
+    setQrText('')
+    setQrFileName(file.name)
+    try {
+      const dataURL = await readFileAsDataURL(file)
+      setQrPreview(dataURL)
+      const res = await api<{ text: string }>('/api/qr/decode', { method: 'POST', body: { image: dataURL } })
+      const text = (res.text || '').trim()
+      if (!text) throw new Error('未识别到二维码内容')
+      setQrText(text)
+      notify(isHTTPURL(text) ? '识别成功：已识别为订阅链接' : '识别成功：已识别为节点内容', 'success')
+    } catch (e: any) {
+      setQrPreview('')
+      setQrFileName('')
+      const msg = e?.message || '二维码识别失败'
+      setQrError(msg)
+      notify(msg, 'error')
+    } finally {
+      setQrLoading(false)
+      if (fileRef.current) fileRef.current.value = ''
+    }
   }
 
   const add = async () => {
@@ -77,6 +140,19 @@ export default function NodesView({
         return
       }
       payload.url = url.trim()
+    } else if (tab === 'qr') {
+      const text = qrText.trim()
+      if (!text) {
+        notify('请先选择包含二维码的图片', 'error')
+        return
+      }
+      if (isHTTPURL(text)) {
+        payload.url = text
+        payload.autoUpdate = true
+      } else {
+        payload.content = text
+        payload.kind = 'qr'
+      }
     } else {
       if (!content.trim()) {
         notify('请粘贴订阅内容或选择文件', 'error')
@@ -271,7 +347,7 @@ export default function NodesView({
                           checked={sub.autoUpdate}
                           disabled={busySub === sub.id}
                           onChange={() => toggleAutoUpdate(sub)}
-                          className="h-3.5 w-3.5 accent-[#A8C7FA]"
+                          className="h-3.5 w-3.5 accent-white"
                         />
                         自动
                       </label>
@@ -359,7 +435,7 @@ export default function NodesView({
                     }
                   }}
                   className={`flex cursor-pointer items-center gap-3 px-4 py-3.5 transition-colors ${
-                    active ? 'bg-g-surface2' : 'hover:bg-[#242628]'
+                    active ? 'bg-g-surface2' : 'hover:bg-white/[0.08]'
                   }`}
                 >
                   <span
@@ -416,6 +492,7 @@ export default function NodesView({
               { key: 'url', label: '链接' },
               { key: 'paste', label: '粘贴' },
               { key: 'file', label: '文件' },
+              { key: 'qr', label: '二维码' },
             ]}
           />
 
@@ -473,6 +550,75 @@ export default function NodesView({
             </div>
           )}
 
+          {tab === 'qr' && (
+            <div className="space-y-3">
+              <div
+                onDragOver={(e) => e.preventDefault()}
+                onDrop={(e) => {
+                  e.preventDefault()
+                  handleQRFile(e.dataTransfer.files?.[0] || null)
+                }}
+                className={`rounded-2xl border border-dashed px-5 py-5 text-center transition-colors ${
+                  qrError ? 'border-g-red/40 bg-g-red/[0.04]' : 'border-g-border bg-g-bg hover:border-g-accent/40'
+                }`}
+              >
+                {qrPreview ? (
+                  <div className="flex flex-col items-center">
+                    <div className="relative rounded-2xl bg-white p-2">
+                      <img src={qrPreview} alt="二维码预览" className="h-36 w-36 rounded-lg object-contain" />
+                      {qrLoading && (
+                        <div className="absolute inset-0 flex items-center justify-center rounded-2xl bg-black/55">
+                          <Spinner className="h-6 w-6 text-g-accent" />
+                        </div>
+                      )}
+                    </div>
+                    <div className="mt-2 max-w-full truncate text-[11px] text-g-muted">{qrFileName}</div>
+                  </div>
+                ) : (
+                  <div className="flex flex-col items-center py-3">
+                    <div className="flex h-12 w-12 items-center justify-center rounded-full bg-g-surface2 text-g-muted">
+                      {qrLoading ? <Spinner className="h-5 w-5 text-g-accent" /> : <Icon name="qr" className="h-6 w-6" />}
+                    </div>
+                    <p className="mt-3 text-sm text-g-text">{qrLoading ? '正在识别二维码…' : '拖拽二维码图片到此处，或点击选择'}</p>
+                    <p className="mt-1 text-xs text-g-muted">支持 PNG / JPG / GIF，图片只在本机识别</p>
+                  </div>
+                )}
+                {qrError && !qrLoading && <p className="mt-2 text-xs text-g-red">{qrError}</p>}
+                <input
+                  ref={fileRef}
+                  type="file"
+                  accept="image/png,image/jpeg,image/gif"
+                  className="hidden"
+                  onChange={(e) => handleQRFile(e.target.files?.[0] || null)}
+                />
+                <button className="btn-ghost btn-sm mt-3" disabled={qrLoading} onClick={() => fileRef.current?.click()}>
+                  {qrPreview ? '重新选择图片' : '选择图片'}
+                </button>
+              </div>
+
+              {qrText && (
+                <div className="rounded-2xl bg-g-bg p-3.5">
+                  <div className="mb-1.5 flex items-center justify-between gap-2">
+                    <span className="text-[11px] text-g-muted">
+                      识别结果 · {isHTTPURL(qrText) ? '订阅链接' : '节点内容'}
+                    </span>
+                    <button
+                      className="inline-flex items-center gap-1 text-[11px] text-g-muted transition-colors hover:text-g-accent"
+                      onClick={() => {
+                        navigator.clipboard?.writeText(qrText).then(() => notify('已复制识别结果', 'success')).catch(() => {})
+                      }}
+                    >
+                      <Icon name="copy" className="h-3 w-3" /> 复制
+                    </button>
+                  </div>
+                  <div className="max-h-24 overflow-y-auto break-all font-mono text-[11px] leading-relaxed text-g-text">{qrText}</div>
+                </div>
+              )}
+
+              <input className="input" placeholder="名称（可选）" value={name} onChange={(e) => setName(e.target.value)} />
+            </div>
+          )}
+
           <div className="flex items-center justify-between gap-3 pt-1">
             <span className="text-[11px] text-g-muted">仅在本机解析，只提取节点</span>
             <div className="flex gap-2">
@@ -485,7 +631,11 @@ export default function NodesView({
               >
                 取消
               </button>
-              <button className="btn-primary" disabled={adding} onClick={add}>
+              <button
+                className="btn-primary"
+                disabled={adding || qrLoading || (tab === 'qr' && !qrText.trim())}
+                onClick={add}
+              >
                 {adding ? <Spinner className="h-4 w-4" /> : null}
                 添加
               </button>

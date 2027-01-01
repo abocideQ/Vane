@@ -279,7 +279,7 @@ export default function SettingsView({
             onTouchEnd={commitStagger}
             onKeyUp={commitStagger}
             onBlur={commitStagger}
-            className="w-full accent-[#A8C7FA]"
+            className="w-full accent-white"
           />
           <div className="mt-1.5 flex justify-between text-[10px] text-g-dim">
             <span>150 ms</span>
@@ -312,7 +312,7 @@ export default function SettingsView({
       <section className="overflow-hidden rounded-[24px] bg-g-surface">
         <button
           onClick={() => setAdvancedOpen((v) => !v)}
-          className="flex w-full items-center justify-between px-5 py-4 text-left transition-colors hover:bg-[#232527]"
+          className="flex w-full items-center justify-between px-5 py-4 text-left transition-colors hover:bg-white/[0.08]"
         >
           <span className="text-sm text-g-text">高级与诊断</span>
           <Icon name="chevronDown" className={`h-4 w-4 text-g-muted transition-transform ${advancedOpen ? 'rotate-180' : ''}`} />
@@ -356,7 +356,7 @@ export default function SettingsView({
                 <span className="text-sm text-g-text">运行日志</span>
                 <div className="flex items-center gap-1">
                   <label className="mr-1 flex cursor-pointer items-center gap-1.5 text-[11px] text-g-muted">
-                    <input type="checkbox" checked={logsAuto} onChange={(e) => setLogsAuto(e.target.checked)} className="h-3.5 w-3.5 accent-[#A8C7FA]" />
+                    <input type="checkbox" checked={logsAuto} onChange={(e) => setLogsAuto(e.target.checked)} className="h-3.5 w-3.5 accent-white" />
                     自动滚动
                   </label>
                   <button className="btn-ghost btn-sm" onClick={exportLogs}>
@@ -382,7 +382,7 @@ export default function SettingsView({
                   className="input h-8 w-40 rounded-full py-1 text-xs"
                 />
               </div>
-              <div ref={logBox} className="h-72 overflow-y-auto rounded-2xl bg-g-bg p-3 font-mono text-[11px] leading-relaxed">
+              <div ref={logBox} className="h-72 overflow-y-auto rounded-2xl border border-white/[0.06] bg-black/60 p-3 font-mono text-[11px] leading-relaxed">
                 {filteredLogs.length === 0 ? (
                   <div className="py-12 text-center text-g-dim">暂无日志</div>
                 ) : (

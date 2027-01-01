@@ -16,8 +16,12 @@
     font-family: 'Google Sans', 'Inter', 'Segoe UI Variable Display', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif;
   }
   ::selection {
-    background: rgba(168, 199, 250, 0.32);
+    background: rgba(255, 255, 255, 0.24);
     color: #fff;
+  }
+  select option {
+    background-color: #0d0d0d;
+    color: #ededed;
   }
 }
 
@@ -51,8 +55,8 @@
     @apply gap-1.5 px-3 py-1.5 text-xs;
   }
   .input {
-    @apply w-full rounded-2xl border border-transparent bg-g-bg px-4 py-2.5 text-sm text-g-text placeholder-g-dim transition
-      hover:bg-[#17181a] focus:border-g-accent/60 focus:outline-none focus:ring-0;
+    @apply w-full rounded-2xl border border-transparent bg-white/[0.06] px-4 py-2.5 text-sm text-g-text placeholder-g-dim transition
+      hover:bg-white/[0.09] focus:border-white/30 focus:outline-none focus:ring-0;
   }
   .badge {
     @apply inline-flex items-center gap-1 whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] font-medium;
@@ -79,14 +83,14 @@
 
 * {
   scrollbar-width: thin;
-  scrollbar-color: rgba(154, 160, 166, 0.28) transparent;
+  scrollbar-color: rgba(255, 255, 255, 0.2) transparent;
 }
 *::-webkit-scrollbar {
   width: 7px;
   height: 7px;
 }
 *::-webkit-scrollbar-thumb {
-  background: rgba(154, 160, 166, 0.28);
+  background: rgba(255, 255, 255, 0.2);
   border-radius: 999px;
 }
 

@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="none">
+  <defs>
+    <linearGradient id="vane-bg" x1="20" y1="16" x2="236" y2="240" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#162447"/>
+      <stop offset="52%" stop-color="#1D4ED8"/>
+      <stop offset="100%" stop-color="#5B9BFF"/>
+    </linearGradient>
+    <linearGradient id="vane-right" x1="112" y1="192" x2="202" y2="62" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#93C5FD"/>
+      <stop offset="100%" stop-color="#E0F2FE"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#vane-bg)"/>
+  <rect x="9.5" y="9.5" width="237" height="237" rx="54.5" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="3"/>
+  <polygon points="109,195 133,164 202,62 162,62" fill="url(#vane-right)"/>
+  <polygon points="60,68 100,68 133,164 109,195" fill="#FFFFFF"/>
+</svg>

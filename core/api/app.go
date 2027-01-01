@@ -788,6 +788,9 @@ func (a *App) SetMode(ctx context.Context, m mode.Mode) (mode.SwitchResult, erro
 	}
 	a.mu.Lock()
 	a.settings.Mode = string(m)
+	if m == mode.Smart || m == mode.Global {
+		a.settings.LastMode = string(m)
+	}
 	st := a.settings
 	a.mu.Unlock()
 	if err := a.store.SaveSettings(st); err != nil {
@@ -880,6 +883,9 @@ func (a *App) SetTakeover(ctx context.Context, takeover string) error {
 
 	a.mu.Lock()
 	a.settings.Takeover = takeover
+	if takeover == store.TakeoverSystemProxy || takeover == store.TakeoverTun {
+		a.settings.LastTakeover = takeover
+	}
 	st := a.settings
 	a.mu.Unlock()
 	if err := a.store.SaveSettings(st); err != nil {
@@ -899,6 +905,96 @@ func (a *App) SetTakeover(ctx context.Context, takeover string) error {
 	a.logs.Infof("[vane] 接管模式切换为 %s", takeover)
 	a.events.Publish("takeover", map[string]string{"takeover": takeover})
 	return nil
+}
+
+// PowerResult is returned by PUT /api/power.
+type PowerResult struct {
+	Powered  bool      `json:"powered"`
+	Mode     mode.Mode `json:"mode"`
+	Takeover string    `json:"takeover"`
+	Note     string    `json:"note,omitempty"`
+}
+
+// SetPower is the master proxy switch. Turning it ON restores the last active
+// takeover (default system_proxy, falling back from tun when unprivileged) and
+// routing mode (default smart). Turning it OFF remembers the active choices,
+// releases system/TUN takeover back to port_only and switches mode to direct.
+func (a *App) SetPower(ctx context.Context, enabled bool) (PowerResult, error) {
+	s := a.settingsSnapshot()
+	curMode := a.modeSw.Current()
+
+	if enabled {
+		if !a.kernelHealthy(ctx) {
+			return PowerResult{Powered: false, Mode: curMode, Takeover: s.Takeover}, errors.New("mihomo 内核未运行，无法开启代理")
+		}
+		targetMode := curMode
+		if targetMode == mode.Direct {
+			targetMode = parseModeOr(s.LastMode, mode.Smart)
+			if targetMode == mode.Direct {
+				targetMode = mode.Smart
+			}
+		}
+		targetTakeover := s.Takeover
+		note := ""
+		if targetTakeover == store.TakeoverPortOnly {
+			targetTakeover = s.LastTakeover
+			if targetTakeover != store.TakeoverSystemProxy && targetTakeover != store.TakeoverTun {
+				targetTakeover = store.TakeoverSystemProxy
+			}
+			if targetTakeover == store.TakeoverTun {
+				if ok, _ := a.plat.CheckTunPrivilege(a.mihomoPath); !ok {
+					targetTakeover = store.TakeoverSystemProxy
+					note = "全局网卡权限未就绪，已自动改用系统代理"
+				}
+			}
+		}
+		if targetMode != curMode {
+			if _, err := a.SetMode(ctx, targetMode); err != nil {
+				return PowerResult{Powered: false, Mode: curMode, Takeover: s.Takeover}, err
+			}
+		}
+		if targetTakeover != s.Takeover {
+			if err := a.SetTakeover(ctx, targetTakeover); err != nil {
+				return PowerResult{Powered: false, Mode: targetMode, Takeover: s.Takeover}, err
+			}
+		}
+		res := PowerResult{Powered: true, Mode: targetMode, Takeover: targetTakeover, Note: note}
+		a.logs.Infof("[vane] 总开关已开启 (mode=%s, takeover=%s)", targetMode, targetTakeover)
+		a.events.Publish("power", res)
+		return res, nil
+	}
+
+	// Turning OFF: persist the last active takeover/mode before releasing.
+	a.mu.Lock()
+	changed := false
+	if a.settings.Takeover == store.TakeoverSystemProxy || a.settings.Takeover == store.TakeoverTun {
+		a.settings.LastTakeover = a.settings.Takeover
+		changed = true
+	}
+	if curMode == mode.Smart || curMode == mode.Global {
+		a.settings.LastMode = string(curMode)
+		changed = true
+	}
+	saved := a.settings
+	a.mu.Unlock()
+	if changed {
+		_ = a.store.SaveSettings(saved)
+	}
+
+	if saved.Takeover != store.TakeoverPortOnly {
+		if err := a.SetTakeover(ctx, store.TakeoverPortOnly); err != nil {
+			return PowerResult{Powered: true, Mode: curMode, Takeover: saved.Takeover}, err
+		}
+	}
+	if a.kernelHealthy(ctx) && curMode != mode.Direct {
+		if _, err := a.SetMode(ctx, mode.Direct); err != nil {
+			return PowerResult{Powered: false, Mode: curMode, Takeover: store.TakeoverPortOnly}, err
+		}
+	}
+	res := PowerResult{Powered: false, Mode: mode.Direct, Takeover: store.TakeoverPortOnly}
+	a.logs.Infof("[vane] 总开关已关闭 (已恢复系统网络并切为直连)")
+	a.events.Publish("power", res)
+	return res, nil
 }
 
 // enableSystemProxy captures the original proxy state as a dirty flag, then
@@ -1779,6 +1875,7 @@ func (a *App) Learning(limit int) []router.Entry {
 type Status struct {
 	Version      string            `json:"version"`
 	Platform     string            `json:"platform"`
+	Powered      bool              `json:"powered"`
 	Mode         string            `json:"mode"`
 	Takeover     string            `json:"takeover"`
 	Settings     store.Settings    `json:"settings"`
@@ -1854,6 +1951,7 @@ func (a *App) Status(ctx context.Context) Status {
 	} else {
 		st.Kernel = mihomo.Status{BinPath: path}
 	}
+	st.Powered = st.Kernel.Running && st.Kernel.Healthy && st.Takeover != store.TakeoverPortOnly && st.Mode != string(mode.Direct)
 	if rs != nil {
 		st.SmartRouter = SmartRouterStatus{Addr: rs.Addr(), Listening: rs.Addr() != "", LearningCount: len(rs.Learning(0))}
 	}

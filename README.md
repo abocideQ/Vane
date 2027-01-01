@@ -15,10 +15,11 @@ Vane 是基于官方原版 **mihomo**（原 Clash.Meta）内核的极简、智�
   缓存 TTL：直连胜出 24h / 明确阻断 7d / 仅超时落入代理 30m；`localhost`、`*.local`、`127.0.0.0/8`、`::1` 永远直连且不进入学习流。
 - **脚本上下文真实可用**：`ctx.ip` 为解析后的真实 IP，`ctx.geoip` 通过内置 `Country.mmdb` 查询国家/地区码；不再暴露无法可靠获取的 `ctx.process` 死字段。
 - **纯本地多格式订阅**：Clash/mihomo YAML、Base64 通用订阅、`vless://` `vmess://` `trojan://` `ss://` `hysteria2://`/`hy2://` `tuic://` `socks://` `http(s)://`、sing-box JSON、WireGuard `.conf`；只取节点，丢弃机场配置中的多余内容与任何 UDP 443 REJECT 规则。
+- **二维码图片识别添加订阅**：「添加订阅」弹窗新增「二维码」页签，支持上传 / 拖拽 PNG、JPG、GIF 图片（最大 8MB），由纯 Go 的 `gozxing` 在本机解码，不上传任何服务器；识别到 `http(s)://` 时自动按 URL 订阅提交（开启自动刷新），识别到分享链接或节点内容时按粘贴订阅处理，可填写可选名称后直接添加。
 - **加密 DNS 兜底**：`runtime.yaml` 的 `dns` 配置国内明文解析 + 加密 `fallback`（DoH）与 `fallback-filter: {geoip: true, geoip-code: CN}`；Smart Router 的 DoH 仅在境内 DNS 失败时按需走代理查询，不浪费正常解析流量。
 - **安全本地 API**：所有 `/api/*`（含 WebSocket）均要求每个进程随机生成的 `X-Vane-Token`；CORS 仅允许 `localhost` / `127.0.0.1` / Wails Origin 白名单，拒绝任意公网站点的跨站请求。
 - **三选一互斥接管**：仅本地端口 / 系统代理（Win 注册表 + WinInet；Linux GNOME gsettings / KDE kwriteconfig）/ TUN；退出与崩溃脏标记恢复，绝不遗留死代理；管理员提权重启时旧实例先优雅释放 `vane.db`、mihomo 与端口。
-- **Gemini 风格极简 UI**：单列居中 `max-w-[880px]`、柔和深石板色阶（`#131314` / `#1E1F20` / `#282A2C`）、浅蓝 `#A8C7FA` 单一强调色、无英文眉标/霓虹发光/蓝图网格；5 个两字导航（概览 / 节点 / 守护 / 分流 / 设置），可收起侧边栏，渐进式披露高级诊断信息。
+- **Gemini 风格极简 UI**：单列居中 `max-w-[880px]`、柔和深石板色阶（`#131314` / `#1E1F20` / `#282A2C`）、浅蓝 `#A8C7FA` 单一强调色、无英文眉标/霓虹发光/蓝图网格；5 个两字导航（概览 / 节点 / 守护 / 分流 / 设置），可收起侧边栏，渐进式披露高级诊断信息；概览页提供一键总开关（恢复上次接管方式与模式，关闭时释放系统代理/网卡并切为直连）。
 - **托盘驻留零 UI 内存**：Wails v3 桌面壳关闭窗口即销毁 WebView 窗口（仅保留 Go Core + 托盘），左键/双击托盘按需重建。
 
 ---
@@ -40,6 +41,10 @@ Vane 是基于官方原版 **mihomo**（原 Clash.Meta）内核的极简、智�
 | 设置 | 移动端概览 |
 | :---: | :---: |
 | ![设置](docs/screenshots/settings.png) | ![移动端概览](docs/screenshots/mobile-home.png) |
+
+| 添加订阅 · 二维码图片识别 | 概览 · 总开关开启状态 |
+| :---: | :---: |
+| ![添加订阅二维码](docs/screenshots/add-qr.png) | ![总开关开启](docs/screenshots/home.png) |
 
 更多移动端截图见 `docs/screenshots/`（`mobile-nodes.png`、`mobile-guard.png`、`mobile-smart.png`、`mobile-settings.png`）。
 
@@ -150,7 +155,7 @@ CC=clang CGO_ENABLED=1 go test -race ./...
 CGO_ENABLED=0 go test ./...
 ```
 
-测试覆盖：配置生成（三层规则顺序 / 无 UDP 443 REJECT / TUN 排除 / Fake-IP 合并 / localhost 与 ::1 直连 / 加密 fallback DNS / 直通 Listener / 区域分组）、5 类订阅解析与脏配置丢弃、三档热切与精准断连、JS 沙箱 50ms 熔断与危险调用拒绝、脚本 `ctx.ip`/`ctx.geoip` 注入与 DNS 复用、竞速状态机与落败连接防泄漏、loopback 不写学习流、DNS 防污染/已知投毒特征/DoH 回退、学习缓存 TTL、订阅自动刷新、守护预设热更新、令牌与 Origin 白名单安全校验、管理员提权优雅退出与释放存储锁、系统代理改端口同步刷新、Windows 动态物理网卡绑定缓存、SO_MARK 权限降级判断、脏标记恢复、WebSocket 推送等。
+测试覆盖：配置生成（三层规则顺序 / 无 UDP 443 REJECT / TUN 排除 / Fake-IP 合并 / localhost 与 ::1 直连 / 加密 fallback DNS / 直通 Listener / 区域分组）、5 类订阅解析与脏配置丢弃、二维码图片解码（`sub.DecodeQRImage` 正常 URL / 分享链接 / 多行内容、空白图与非法图片、API Base64/DataURL 上传与未授权拒绝）、三档热切与精准断连、总开关状态流转、JS 沙箱 50ms 熔断与危险调用拒绝、脚本 `ctx.ip`/`ctx.geoip` 注入与 DNS 复用、竞速状态机与落败连接防泄漏、loopback 不写学习流、DNS 防污染/已知投毒特征/DoH 回退、学习缓存 TTL、订阅自动刷新、守护预设热更新、令牌与 Origin 白名单安全校验、管理员提权优雅退出与释放存储锁、系统代理改端口同步刷新、Windows 动态物理网卡绑定缓存、SO_MARK 权限降级判断、脏标记恢复、WebSocket 推送等。
 
 Windows 系统代理真实注册表往返测试为显式开关（会短暂修改系统代理并始终恢复原值）：
 
@@ -202,6 +207,7 @@ go test ./core/platform -run TestWindowsSystemProxyRoundTrip -v
 | PUT | `/api/guard/presets/{id}` | 开关内置预设 `{enabled}` |
 | POST | `/api/guard/custom`、DELETE `/api/guard/custom/{id}` | 添加 / 移除自定义守护 |
 | GET / POST | `/api/subscriptions` | 列表 / 添加订阅（`url` 或 `content`+`kind`） |
+| POST | `/api/qr/decode` | 本机识别二维码图片 `{image: "data:image/png;base64,..."}`（也接受纯 Base64），返回 `{text}`；仅 PNG/JPG/GIF，最大 8MB |
 | POST | `/api/subscriptions/{id}/refresh` | 立即刷新 URL 订阅 |
 | PUT | `/api/subscriptions/{id}/auto-update` | 开关定时刷新（后台每 6 小时检查到期项） |
 | DELETE | `/api/subscriptions/{id}` | 删除订阅 |
@@ -233,7 +239,7 @@ go test ./core/platform -run TestWindowsSystemProxyRoundTrip -v
 | **P1-6** AC-01 真实管理员 TUN 证据 | **环境受限，待复验环境补齐** | 本机会话无管理员权限，无法真实创建 TUN 网卡并运行 `cloudflared tunnel`；代码与配置项已就绪（TUN 排除网段、守护合并、模式热切），需在管理员 Windows / `setcap` 后 Linux 上按 `README` 流程录制 60 次探活与 10 次热切证据 |
 | **UI/UX** Gemini 极简重构 | 已完成 | 单列 `max-w-[880px]`、石板色阶与 `#A8C7FA` 单一强调色、无英文眉标/霓虹/网格；5 个两字导航可收起；概览 3 层聚焦；节点工具栏 + 添加弹窗 + 整行切换；守护紧凑设置列表 + `+ 添加本机软件`；分流三 Tab（最近记录/指定网站/脚本，语法参考浮层）；设置即改即生效 + 高级与诊断默认折叠；移动端底部安全间距修复；截图已刷新至 `docs/screenshots/` |
 
-无头 Chrome（CDP）端到端 UI 验证 22/22 通过：模式切换、节点搜索与整行切换、极简添加弹窗、分流三 Tab、指定网站增删、脚本正常命中与死循环 50ms 熔断降级、语法参考无 `ctx.process`、守护开关与添加本机软件弹窗、设置即点即生效（未知网站默认行为 + 端口失焦保存）、高级与诊断默认折叠、移动端五页无横向溢出、无未捕获前端异常。
+无头 Chrome（CDP）端到端 UI 验证 25/25 通过：总开关开启/关闭与系统代理恢复、模式切换、节点搜索与整行切换、极简添加弹窗、二维码图片本机识别并添加订阅（节点内容 + 通过 UI 删除）、分流三 Tab、指定网站增删、脚本正常命中与死循环 50ms 熔断降级、语法参考无 `ctx.process`、守护开关与添加本机软件弹窗、设置即点即生效（未知网站默认行为 + 端口失焦保存）、高级与诊断默认折叠、移动端五页无横向溢出、无未捕获前端异常。
 
 ---
 

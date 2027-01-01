@@ -46,7 +46,7 @@ export function Segmented<T extends string>({
   className?: string
 }) {
   return (
-    <div className={`inline-flex flex-wrap gap-1 rounded-full bg-g-bg p-1 ${className}`}>
+    <div className={`inline-flex flex-wrap gap-1 rounded-full bg-white/[0.06] p-1 ${className}`}>
       {items.map((it) => {
         const active = it.key === value
         return (
@@ -55,7 +55,7 @@ export function Segmented<T extends string>({
             type="button"
             onClick={() => onChange(it.key)}
             className={`flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors ${
-              active ? 'bg-g-surface2 text-g-accent' : 'text-g-muted hover:text-g-text'
+              active ? 'bg-white/[0.14] text-white' : 'text-g-muted hover:text-g-text'
             }`}
           >
             {it.icon && <Icon name={it.icon} className="h-3.5 w-3.5" />}
@@ -84,11 +84,11 @@ export function Toggle({
       disabled={disabled}
       onClick={() => onChange(!checked)}
       className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors duration-200
-        ${checked ? 'bg-g-accent' : 'bg-[#3c4043]'} ${disabled ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'}`}
+        ${checked ? 'bg-g-accent' : 'bg-white/[0.18]'} ${disabled ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'}`}
     >
       <span
-        className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform duration-200
-          ${checked ? 'translate-x-6' : 'translate-x-1'}`}
+        className={`inline-block h-4 w-4 transform rounded-full shadow transition-transform duration-200
+          ${checked ? 'translate-x-6 bg-black' : 'translate-x-1 bg-white/80'}`}
       />
     </button>
   )
@@ -140,9 +140,9 @@ export function Modal({
   if (!open) return null
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-      <div className="absolute inset-0 bg-black/60 backdrop-blur-sm" onClick={onClose} />
+      <div className="absolute inset-0 bg-black/75 backdrop-blur-sm" onClick={onClose} />
       <div
-        className={`card relative z-10 flex max-h-[86vh] w-full flex-col overflow-hidden ${wide ? 'max-w-3xl' : 'max-w-lg'}`}
+        className={`relative z-10 flex max-h-[86vh] w-full flex-col overflow-hidden rounded-[24px] border border-white/[0.10] bg-[#0c0c0c] ${wide ? 'max-w-3xl' : 'max-w-lg'}`}
       >
         <div className="flex items-center justify-between px-6 py-4">
           <h3 className="text-base font-medium text-g-text">{title}</h3>
@@ -168,7 +168,30 @@ export function EmptyState({ icon = 'inbox', title, hint }: { icon?: IconName; t
   )
 }
 
+export function VaneLogo({ className = 'h-8 w-8' }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 256 256" fill="none" aria-hidden="true">
+      <defs>
+        <linearGradient id="vane-logo-bg" x1="20" y1="16" x2="236" y2="240" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#162447" />
+          <stop offset="52%" stopColor="#1D4ED8" />
+          <stop offset="100%" stopColor="#5B9BFF" />
+        </linearGradient>
+        <linearGradient id="vane-logo-right" x1="112" y1="192" x2="202" y2="62" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#93C5FD" />
+          <stop offset="100%" stopColor="#E0F2FE" />
+        </linearGradient>
+      </defs>
+      <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#vane-logo-bg)" />
+      <rect x="9.5" y="9.5" width="237" height="237" rx="54.5" stroke="#FFFFFF" strokeOpacity="0.16" strokeWidth="3" />
+      <polygon points="109,195 133,164 202,62 162,62" fill="url(#vane-logo-right)" />
+      <polygon points="60,68 100,68 133,164 109,195" fill="#FFFFFF" />
+    </svg>
+  )
+}
+
 export type IconName =
+  | 'power'
   | 'home'
   | 'nodes'
   | 'shield'
@@ -201,39 +224,69 @@ export type IconName =
   | 'filter'
   | 'info'
   | 'layers'
+  | 'qr'
 
 const PATHS: Record<IconName, ReactNode> = {
-  home: <path d="M3 10.5L12 3l9 7.5V20a1 1 0 01-1 1h-5v-6H9v6H4a1 1 0 01-1-1v-9.5z" />,
-  nodes: (
+  power: (
     <>
-      <circle cx="6" cy="6" r="2.5" />
-      <circle cx="18" cy="6" r="2.5" />
-      <circle cx="12" cy="18" r="2.5" />
-      <path d="M8.3 7.5l2.4 8M15.7 7.5l-2.4 8M8.5 6h7" fill="none" stroke="currentColor" strokeWidth="1.6" />
+      <path d="M12 3v8.5" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" />
+      <path d="M6.6 6.8a7.8 7.8 0 1010.8 0" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" />
     </>
   ),
-  shield: <path d="M12 2l8 3v6c0 5.2-3.4 9.3-8 11-4.6-1.7-8-5.8-8-11V5l8-3z" />,
+  home: (
+    <path
+      d="M4 10.5L12 4l8 6.5V19a1.5 1.5 0 01-1.5 1.5H14.5V15a2.5 2.5 0 00-5 0v5.5H5.5A1.5 1.5 0 014 19v-8.5z"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.75"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  ),
+  nodes: (
+    <>
+      <circle cx="6.5" cy="6.5" r="2.25" fill="none" stroke="currentColor" strokeWidth="1.75" />
+      <circle cx="17.5" cy="6.5" r="2.25" fill="none" stroke="currentColor" strokeWidth="1.75" />
+      <circle cx="12" cy="17.5" r="2.25" fill="none" stroke="currentColor" strokeWidth="1.75" />
+      <path d="M8.75 6.5h6.5M7.8 8.5l3 7M16.2 8.5l-3 7" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" />
+    </>
+  ),
+  shield: (
+    <path
+      d="M12 3l7.5 2.8v5.7c0 4.6-3.1 8.4-7.5 9.8-4.4-1.4-7.5-5.2-7.5-9.8V5.8L12 3z"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.75"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  ),
   sparkles: (
     <>
-      <path d="M12 2l1.8 5.2L19 9l-5.2 1.8L12 16l-1.8-5.2L5 9l5.2-1.8L12 2z" />
-      <path d="M19 14l.9 2.6L22.5 17.5l-2.6.9L19 21l-.9-2.6-2.6-.9 2.6-.9L19 14z" />
-      <path d="M5 15l.7 2 2 .7-2 .7L5 20.4l-.7-2-2-.7 2-.7.7-2z" />
+      <path
+        d="M11.5 3.5l1.6 4.7 4.7 1.6-4.7 1.6-1.6 4.7-1.6-4.7-4.7-1.6 4.7-1.6 1.6-4.7z"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.75"
+        strokeLinejoin="round"
+      />
+      <path d="M18.5 14.5l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8.8-2.2z" fill="currentColor" />
     </>
   ),
   settings: (
     <>
-      <circle cx="12" cy="12" r="3.2" fill="none" stroke="currentColor" strokeWidth="2" />
+      <circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" strokeWidth="1.75" />
       <path
-        d="M12 2.5v2.2M12 19.3v2.2M2.5 12h2.2M19.3 12h2.2M5.3 5.3l1.6 1.6M17.1 17.1l1.6 1.6M18.7 5.3l-1.6 1.6M6.9 17.1l-1.6 1.6"
+        d="M12 3.2v2.1M12 18.7v2.1M3.2 12h2.1M18.7 12h2.1M5.8 5.8l1.5 1.5M16.7 16.7l1.5 1.5M18.2 5.8l-1.5 1.5M7.3 16.7l-1.5 1.5"
         fill="none"
         stroke="currentColor"
-        strokeWidth="2"
+        strokeWidth="1.75"
         strokeLinecap="round"
       />
     </>
   ),
-  up: <path d="M12 4l7 8h-4v8h-6v-8H5l7-8z" />,
-  down: <path d="M12 20l-7-8h4V4h6v8h4l-7 8z" />,
+  up: <path d="M12 5v14m0-14l-5 5m5-5l5 5" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" />,
+  down: <path d="M12 19V5m0 14l-5-5m5 5l5-5" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" />,
   check: <path d="M20 6L9 17l-5-5" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />,
   x: <path d="M18 6L6 18M6 6l12 12" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" />,
   plus: <path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" />,
@@ -270,7 +323,16 @@ const PATHS: Record<IconName, ReactNode> = {
       <path d="M3 12h18M12 3c3 3 4 6 4 9s-1 6-4 9c-3-3-4-6-4-9s1-6 4-9z" fill="none" stroke="currentColor" strokeWidth="1.5" />
     </>
   ),
-  zap: <path d="M13 2L4 14h6l-1 8 9-12h-6l1-8z" />,
+  zap: (
+    <path
+      d="M13 3L5.5 13.5h5.5L10.5 21l8-10.5h-5.5L13 3z"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.75"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  ),
   cpu: (
     <>
       <rect x="6" y="6" width="12" height="12" rx="2" fill="none" stroke="currentColor" strokeWidth="1.8" />
@@ -338,6 +400,14 @@ const PATHS: Record<IconName, ReactNode> = {
     <>
       <path d="M12 3l9 5-9 5-9-5 9-5z" />
       <path d="M3 13l9 5 9-5M3 17l9 5 9-5" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+    </>
+  ),
+  qr: (
+    <>
+      <rect x="3" y="3" width="7" height="7" rx="1" fill="none" stroke="currentColor" strokeWidth="1.8" />
+      <rect x="14" y="3" width="7" height="7" rx="1" fill="none" stroke="currentColor" strokeWidth="1.8" />
+      <rect x="3" y="14" width="7" height="7" rx="1" fill="none" stroke="currentColor" strokeWidth="1.8" />
+      <path d="M14 14h3v3h-3zM20 14v3M14 20h3M17 20h4v1" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
     </>
   ),
 }

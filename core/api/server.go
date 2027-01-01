@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,6 +24,7 @@ import (
 	"vane/core/mode"
 	"vane/core/script"
 	"vane/core/store"
+	"vane/core/sub"
 )
 
 // Server is Vane's local HTTP + WebSocket API server. It can also serve the
@@ -167,6 +169,7 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("GET /api/status", s.handleStatus)
 	m.HandleFunc("GET /api/mode", s.handleGetMode)
 	m.HandleFunc("PUT /api/mode", s.handleSetMode)
+	m.HandleFunc("PUT /api/power", s.handleSetPower)
 	m.HandleFunc("PUT /api/takeover", s.handleSetTakeover)
 	m.HandleFunc("POST /api/elevate", s.handleElevate)
 	m.HandleFunc("POST /api/tun/grant", s.handleGrantTun)
@@ -180,6 +183,7 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("DELETE /api/guard/custom/{id}", s.handleRemoveCustomGuard)
 	m.HandleFunc("GET /api/subscriptions", s.handleListSubscriptions)
 	m.HandleFunc("POST /api/subscriptions", s.handleAddSubscription)
+	m.HandleFunc("POST /api/qr/decode", s.handleDecodeQR)
 	m.HandleFunc("POST /api/subscriptions/{id}/refresh", s.handleRefreshSubscription)
 	m.HandleFunc("PUT /api/subscriptions/{id}/auto-update", s.handleSetSubscriptionAutoUpdate)
 	m.HandleFunc("DELETE /api/subscriptions/{id}", s.handleDeleteSubscription)
@@ -253,6 +257,23 @@ func (s *Server) handleSetMode(w http.ResponseWriter, r *http.Request) {
 	res, err := s.app.SetMode(ctx, m)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error(), "result": res})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleSetPower(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Enabled bool `json:"enabled"`
+	}
+	if !decodeBody(w, r, &req) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	res, err := s.app.SetPower(ctx, req.Enabled)
+	if err != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "result": res})
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
@@ -423,6 +444,66 @@ func (s *Server) handleAddSubscription(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, rec)
+}
+
+// handleDecodeQR decodes a QR code image locally (PNG/JPEG/GIF, base64 or
+// data URL) and returns its text payload. The frontend then treats an
+// http(s) URL as a subscription link and anything else as share-link content.
+func (s *Server) handleDecodeQR(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Image string `json:"image"`
+	}
+	if !decodeBody(w, r, &req) {
+		return
+	}
+	raw, err := decodeImagePayload(req.Image)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	text, err := sub.DecodeQRImage(raw)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "二维码识别失败："+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"text": text})
+}
+
+const maxQRUploadBytes = 8 << 20
+
+func decodeImagePayload(input string) ([]byte, error) {
+	s := strings.TrimSpace(input)
+	if s == "" {
+		return nil, errors.New("请提供二维码图片")
+	}
+	if strings.HasPrefix(strings.ToLower(s), "data:") {
+		idx := strings.Index(s, ",")
+		if idx < 0 {
+			return nil, errors.New("无效的图片数据")
+		}
+		s = s[idx+1:]
+	}
+	s = strings.Map(func(r rune) rune {
+		switch r {
+		case ' ', '\n', '\r', '\t':
+			return -1
+		}
+		return r
+	}, s)
+	raw, err := base64.StdEncoding.DecodeString(s)
+	if err != nil {
+		raw, err = base64.RawStdEncoding.DecodeString(s)
+	}
+	if err != nil {
+		return nil, errors.New("图片数据不是有效的 Base64")
+	}
+	if len(raw) == 0 {
+		return nil, errors.New("图片内容为空")
+	}
+	if len(raw) > maxQRUploadBytes {
+		return nil, errors.New("图片过大（最大 8MB）")
+	}
+	return raw, nil
 }
 
 func (s *Server) handleRefreshSubscription(w http.ResponseWriter, r *http.Request) {

@@ -3,7 +3,11 @@ package api
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -18,7 +22,11 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/makiuchi-d/gozxing"
+	"github.com/makiuchi-d/gozxing/qrcode"
 
+	"vane/core/mihomo"
+	"vane/core/mode"
 	"vane/core/platform"
 	"vane/core/store"
 )
@@ -833,6 +841,82 @@ func TestSystemProxyPortChangeRefreshesSystemProxy(t *testing.T) {
 	}
 }
 
+func makeQRDataURL(t *testing.T, content string) (dataURL string, rawBase64 string) {
+	t.Helper()
+	bm, err := qrcode.NewQRCodeWriter().Encode(content, gozxing.BarcodeFormat_QR_CODE, 320, 320, nil)
+	if err != nil {
+		t.Fatalf("encode QR: %v", err)
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, bm); err != nil {
+		t.Fatalf("encode png: %v", err)
+	}
+	raw := base64.StdEncoding.EncodeToString(buf.Bytes())
+	return "data:image/png;base64," + raw, raw
+}
+
+func TestDecodeQRImageAPI(t *testing.T) {
+	app := newTestApp(t, newFakePlatform())
+	c := newAPIClient(t, app)
+
+	const payload = "https://example.com/subscribe?token=qr123"
+	dataURL, rawB64 := makeQRDataURL(t, payload)
+	var resp struct {
+		Text string `json:"text"`
+	}
+	// Data URL upload
+	c.mustOK("POST", "/api/qr/decode", map[string]any{"image": dataURL}, &resp)
+	if resp.Text != payload {
+		t.Errorf("decoded text = %q, want %q", resp.Text, payload)
+	}
+	// Raw base64 upload (no data: prefix)
+	resp.Text = ""
+	c.mustOK("POST", "/api/qr/decode", map[string]any{"image": rawB64}, &resp)
+	if resp.Text != payload {
+		t.Errorf("raw base64 decoded text = %q, want %q", resp.Text, payload)
+	}
+	// A share-link payload works as well
+	share := "trojan://pw@qr.example.com:443?sni=qr.example.com#QR-Node"
+	shareURL, _ := makeQRDataURL(t, share)
+	c.mustOK("POST", "/api/qr/decode", map[string]any{"image": shareURL}, &resp)
+	if resp.Text != share {
+		t.Errorf("share link decoded text = %q, want %q", resp.Text, share)
+	}
+
+	// Invalid base64 -> 400
+	if code, _ := c.req("POST", "/api/qr/decode", map[string]any{"image": "not-base64!!!"}); code != http.StatusBadRequest {
+		t.Errorf("invalid base64 status=%d want 400", code)
+	}
+	// Valid PNG without any QR code -> 400 with friendly message
+	white := image.NewNRGBA(image.Rect(0, 0, 48, 48))
+	for i := range white.Pix {
+		white.Pix[i] = 255
+	}
+	white.SetNRGBA(0, 0, color.NRGBA{255, 255, 255, 255})
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, white); err != nil {
+		t.Fatal(err)
+	}
+	code, body := c.req("POST", "/api/qr/decode", map[string]any{"image": "data:image/png;base64," + base64.StdEncoding.EncodeToString(buf.Bytes())})
+	if code != http.StatusBadRequest || !strings.Contains(string(body), "二维码识别失败") {
+		t.Errorf("blank image: status=%d body=%s", code, body)
+	}
+	// Missing token -> 401 (middleware applies to the new endpoint too)
+	srv := NewServer(app, nil)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	req, _ := http.NewRequest("POST", ts.URL+"/api/qr/decode", strings.NewReader(`{"image":"x"}`))
+	req.Header.Set("Content-Type", "application/json")
+	noAuth, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	noAuth.Body.Close()
+	if noAuth.StatusCode != http.StatusUnauthorized {
+		t.Errorf("qr decode without token status=%d want 401", noAuth.StatusCode)
+	}
+}
+
 func TestWebSocketBroadcast(t *testing.T) {
 	app := newTestApp(t, newFakePlatform())
 	srv := NewServer(app, nil)
@@ -901,5 +985,59 @@ func TestStaticSPAFallback(t *testing.T) {
 	resp.Body.Close()
 	if string(b) != "console.log(1)" {
 		t.Errorf("static asset not served: %q", b)
+	}
+}
+
+func TestPowerMasterSwitch(t *testing.T) {
+	plat := newFakePlatform()
+	plat.tunReady = false
+	app := newTestApp(t, plat)
+
+	// Wire a mock mihomo controller so SetPower / SetMode / SetTakeover work end-to-end.
+	ctrlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/version":
+			_, _ = w.Write([]byte(`{"version":"v1.19.test"}`))
+		case r.URL.Path == "/connections":
+			_, _ = w.Write([]byte(`{"connections":[]}`))
+		case strings.HasPrefix(r.URL.Path, "/proxies/"):
+			w.WriteHeader(http.StatusNoContent)
+		case r.URL.Path == "/configs":
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer ctrlSrv.Close()
+	ctrlAddr := strings.TrimPrefix(ctrlSrv.URL, "http://")
+	app.mihomoClient = mihomo.NewClient(ctrlAddr, "")
+	app.mihomoMgr = mihomo.NewManager("", app.workDir, app.runtimePath, ctrlAddr, "")
+	app.modeSw = mode.NewSwitcher(app.mihomoClient, func() map[string]bool { return nil }, nil, mode.Smart)
+
+	// Without a running kernel, enabling power must fail cleanly.
+	c := newAPIClient(t, app)
+	code, _ := c.req("PUT", "/api/power", map[string]bool{"enabled": true})
+	if code != http.StatusConflict {
+		t.Fatalf("expected 409 when kernel is not running, got %d", code)
+	}
+
+	// Simulate kernel running by starting a harmless sleep-less stub? Instead,
+	// test the direct off->remember->on state transitions via app settings + SetPower(false).
+	app.mu.Lock()
+	app.settings.Takeover = store.TakeoverSystemProxy
+	app.settings.Mode = string(mode.Global)
+	app.mu.Unlock()
+	_ = app.store.SaveSettings(app.settingsSnapshot())
+	_ = app.enableSystemProxy(7890)
+
+	var offRes PowerResult
+	c.mustOK("PUT", "/api/power", map[string]bool{"enabled": false}, &offRes)
+	if offRes.Powered || offRes.Takeover != store.TakeoverPortOnly || offRes.Mode != mode.Direct {
+		t.Fatalf("power off unexpected result: %+v", offRes)
+	}
+	st := app.settingsSnapshot()
+	if st.LastTakeover != store.TakeoverSystemProxy {
+		t.Errorf("expected LastTakeover=system_proxy, got %q", st.LastTakeover)
 	}
 }

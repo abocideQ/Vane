@@ -132,10 +132,10 @@ jobs:
           tar -C "pkg/vane-linux-${ARCH}" -czf "vane-linux-${ARCH}.tar.gz" .
           # .deb package (mihomo + geo live next to binaries under /usr/lib/vane; /usr/bin entries are symlinks)
           DEB="pkg/deb-${ARCH}"
-          mkdir -p "$DEB/DEBIAN" "$DEB/usr/lib/vane/geo" "$DEB/usr/bin" "$DEB/usr/share/applications" "$DEB/usr/share/icons/hicolor/64x64/apps"
+          mkdir -p "$DEB/DEBIAN" "$DEB/usr/lib/vane/geo" "$DEB/usr/bin" "$DEB/usr/share/applications" "$DEB/usr/share/icons/hicolor/256x256/apps"
           cp "$STAGE/vane-desktop" "$STAGE/vane-daemon" "$STAGE/mihomo" "$DEB/usr/lib/vane/"
           cp "$STAGE/geo/"* "$DEB/usr/lib/vane/geo/"
-          cp assets/icon.png "$DEB/usr/share/icons/hicolor/64x64/apps/vane.png"
+          cp assets/icon.png "$DEB/usr/share/icons/hicolor/256x256/apps/vane.png"
           ln -s /usr/lib/vane/vane-desktop "$DEB/usr/bin/vane-desktop"
           ln -s /usr/lib/vane/vane-daemon "$DEB/usr/bin/vane-daemon"
           cat > "$DEB/usr/share/applications/vane.desktop" <<'EOF'

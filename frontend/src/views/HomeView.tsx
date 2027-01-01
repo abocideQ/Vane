@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react'
-import { api, formatBytes, Mode, NodeInfo, Status, SwitchResult, Takeover, TAKEOVER_LABEL } from '../api'
+import { api, formatBytes, Mode, NodeInfo, PowerResult, Status, SwitchResult, Takeover, TAKEOVER_LABEL } from '../api'
 import { Icon, IconName, Modal, Spinner } from '../components/ui'
 import type { Notify, ViewKey } from '../App'
 
@@ -30,6 +30,7 @@ export default function HomeView({
 }) {
   const [busyMode, setBusyMode] = useState<Mode | null>(null)
   const [busyTakeover, setBusyTakeover] = useState<Takeover | null>(null)
+  const [busyPower, setBusyPower] = useState(false)
   const [elevating, setElevating] = useState(false)
   const [elevateOpen, setElevateOpen] = useState(false)
   const [nodes, setNodes] = useState<NodeInfo[]>([])
@@ -49,6 +50,25 @@ export default function HomeView({
     setSpeedState('idle')
     setSpeedMs(null)
   }, [status.selectedNode])
+
+  const togglePower = async () => {
+    if (busyPower || busyMode || busyTakeover) return
+    const next = !status.powered
+    setBusyPower(true)
+    try {
+      const res = await api<PowerResult>('/api/power', { method: 'PUT', body: { enabled: next } })
+      if (res.note) {
+        notify(res.note, 'info')
+      } else {
+        notify(next ? '已开启代理' : '已关闭代理', 'success')
+      }
+      await refresh()
+    } catch (e: any) {
+      notify(e?.message || (next ? '开启失败' : '关闭失败'), 'error')
+    } finally {
+      setBusyPower(false)
+    }
+  }
 
   const switchMode = async (mode: Mode) => {
     if (busyMode || mode === status.mode) return
@@ -142,22 +162,51 @@ export default function HomeView({
     ? status.kernel.running
       ? '内核启动中'
       : '内核未就绪'
-    : status.mode === 'smart'
-      ? '已保护 · 智能分流'
-      : status.mode === 'global'
-        ? '已保护 · 全局代理'
-        : '已暂停代理'
+    : status.powered
+      ? status.mode === 'global'
+        ? '已开启 · 全局代理'
+        : '已开启 · 智能分流'
+      : status.takeover === 'port_only' && status.mode !== 'direct'
+        ? `仅本地端口 · ${status.settings.mixedPort}`
+        : status.takeover !== 'port_only' && status.mode === 'direct'
+          ? status.takeover === 'tun'
+            ? '已暂停 · 保留网卡'
+            : '已暂停 · 全局直连'
+          : '未开启'
 
   return (
     <div className="space-y-8">
-      {/* 1. Status + takeover hub */}
+      {/* 1. Master switch + status + takeover hub */}
       <section>
-        <div className="flex flex-wrap items-start justify-between gap-4">
-          <div>
-            <h1 className="text-[26px] font-normal leading-tight tracking-tight text-g-text md:text-[32px]">{statusTitle}</h1>
-            <div className="mt-2.5 flex items-center gap-4 font-mono text-xs text-g-muted">
-              <span>↓ {formatBytes(traffic.down, true)}</span>
-              <span>↑ {formatBytes(traffic.up, true)}</span>
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-4">
+            <button
+              type="button"
+              onClick={togglePower}
+              disabled={busyPower || !!busyMode || !!busyTakeover}
+              title={status.powered ? '点击关闭代理' : '点击一键开启代理'}
+              aria-label={status.powered ? '关闭代理' : '开启代理'}
+              aria-pressed={status.powered}
+              className={`flex h-14 w-14 shrink-0 items-center justify-center rounded-full transition-all duration-200 disabled:cursor-wait disabled:opacity-60 ${
+                status.powered
+                  ? 'bg-white text-black shadow-[0_0_24px_-4px_rgba(255,255,255,0.35)] hover:bg-white/90'
+                  : 'bg-white/[0.09] text-g-muted hover:bg-white/[0.15] hover:text-white'
+              }`}
+            >
+              {busyPower ? <Spinner className="h-5 w-5" /> : <Icon name="power" className="h-6 w-6" />}
+            </button>
+            <div>
+              <h1 className="text-[24px] font-normal leading-tight tracking-tight text-g-text md:text-[30px]">{statusTitle}</h1>
+              <div className="mt-1.5 flex items-center gap-4 font-mono text-xs text-g-muted">
+                {status.powered || status.takeover !== 'port_only' || status.mode !== 'direct' ? (
+                  <>
+                    <span>↓ {formatBytes(traffic.down, true)}</span>
+                    <span>↑ {formatBytes(traffic.up, true)}</span>
+                  </>
+                ) : (
+                  <span className="font-sans">点击左侧开关一键开启</span>
+                )}
+              </div>
             </div>
           </div>
           <div className="inline-flex rounded-full bg-g-surface p-1">
@@ -196,7 +245,7 @@ export default function HomeView({
                 disabled={!!busyMode}
                 onClick={() => switchMode(m.key)}
                 className={`group rounded-[22px] p-5 text-left transition-colors duration-150 disabled:cursor-wait ${
-                  active ? 'bg-g-surface2' : 'bg-g-surface hover:bg-[#242628]'
+                  active ? 'bg-g-surface2' : 'bg-g-surface hover:bg-white/[0.08]'
                 }`}
               >
                 <div className="flex items-center justify-between">

@@ -9,7 +9,7 @@ import _ "embed"
 //go:embed presets/tunnel_guard.json
 var TunnelGuardPresetsJSON []byte
 
-// IconPNG is the Vane app / system tray icon (64x64 PNG).
+// IconPNG is the Vane app / system tray icon (256x256 PNG).
 //
 //go:embed icon.png
 var IconPNG []byte

@@ -189,6 +189,9 @@ func (d *desktop) setupTray() {
 	menu := d.app.NewMenu()
 	menu.Add("显示主窗口").OnClick(func(*application.Context) { d.showWindow() })
 	menu.AddSeparator()
+	menu.Add("开启代理").OnClick(func(*application.Context) { d.setPower(true) })
+	menu.Add("关闭代理").OnClick(func(*application.Context) { d.setPower(false) })
+	menu.AddSeparator()
 	menu.Add("智能模式").OnClick(func(*application.Context) { d.switchMode(mode.Smart) })
 	menu.Add("全局代理").OnClick(func(*application.Context) { d.switchMode(mode.Global) })
 	menu.Add("全局直连").OnClick(func(*application.Context) { d.switchMode(mode.Direct) })
@@ -217,15 +220,57 @@ func (d *desktop) showWindow() {
 }
 
 func (d *desktop) createWindow() {
+	width, height := 960, 620
+	minWidth, minHeight := 760, 480
+	if d.app.Screen != nil {
+		if primary := d.app.Screen.GetPrimary(); primary != nil && primary.WorkArea.Width > 0 && primary.WorkArea.Height > 0 {
+			if maxW := primary.WorkArea.Width - 48; maxW > 320 && width > maxW {
+				width = maxW
+			}
+			if maxH := primary.WorkArea.Height - 48; maxH > 240 && height > maxH {
+				height = maxH
+			}
+		}
+	}
+	if minWidth > width {
+		minWidth = width
+	}
+	if minHeight > height {
+		minHeight = height
+	}
+
+	titleBarBlack := uint32(0x00000000)     // 0x00BBGGRR = #000000
+	borderDark := uint32(0x001A1A1A)        // subtle dark window border
+	titleTextActive := uint32(0x00EBEBEB)   // active title text
+	titleTextInactive := uint32(0x00787878) // inactive title text
+
 	w := d.app.Window.NewWithOptions(application.WebviewWindowOptions{
 		Name:             "main",
-		Title:            "Vane · 极简智能代理",
-		Width:            1200,
-		Height:           800,
-		MinWidth:         900,
-		MinHeight:        600,
+		Title:            "Vane",
+		Width:            width,
+		Height:           height,
+		MinWidth:         minWidth,
+		MinHeight:        minHeight,
 		URL:              "/",
-		BackgroundColour: application.NewRGB(7, 11, 20),
+		BackgroundColour: application.NewRGB(0, 0, 0),
+		Windows: application.WindowsWindow{
+			Theme: application.Dark,
+			CustomTheme: application.ThemeSettings{
+				DarkModeActive: &application.WindowTheme{
+					TitleBarColour:  &titleBarBlack,
+					TitleTextColour: &titleTextActive,
+					BorderColour:    &borderDark,
+				},
+				DarkModeInactive: &application.WindowTheme{
+					TitleBarColour:  &titleBarBlack,
+					TitleTextColour: &titleTextInactive,
+					BorderColour:    &borderDark,
+				},
+			},
+		},
+		Linux: application.LinuxWindow{
+			Icon: assets.IconPNG,
+		},
 	})
 	w.OnWindowEvent(events.Common.WindowClosing, func(*application.WindowEvent) {
 		// Do not cancel: the native window is destroyed and WebView memory freed.
@@ -246,6 +291,26 @@ func (d *desktop) createWindow() {
 	d.mu.Lock()
 	d.win = w
 	d.mu.Unlock()
+}
+
+func (d *desktop) setPower(enabled bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	res, err := d.core.SetPower(ctx, enabled)
+	if err != nil {
+		d.core.Logs().Warnf("[vane] 托盘切换总开关(%v)失败: %v", enabled, err)
+		return
+	}
+	d.mu.Lock()
+	tray := d.tray
+	d.mu.Unlock()
+	if tray != nil {
+		if res.Powered {
+			tray.SetTooltip(fmt.Sprintf("Vane · 已开启 (%s)", modeLabel(res.Mode)))
+		} else {
+			tray.SetTooltip("Vane · 未开启")
+		}
+	}
 }
 
 func (d *desktop) switchMode(m mode.Mode) {

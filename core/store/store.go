@@ -49,6 +49,8 @@ type Settings struct {
 	AutoStart          bool                `json:"autoStart"`
 	MihomoPath         string              `json:"mihomoPath,omitempty"`
 	LogLevel           string              `json:"logLevel"`
+	LastTakeover       string              `json:"lastTakeover,omitempty"`
+	LastMode           string              `json:"lastMode,omitempty"`
 	CustomRegionGroups map[string][]string `json:"customRegionGroups,omitempty"`
 }
 
@@ -90,6 +92,12 @@ func (s *Settings) Normalize() {
 	}
 	if s.LogLevel == "" {
 		s.LogLevel = "info"
+	}
+	if s.LastTakeover != TakeoverSystemProxy && s.LastTakeover != TakeoverTun {
+		s.LastTakeover = ""
+	}
+	if s.LastMode != "smart" && s.LastMode != "global" {
+		s.LastMode = ""
 	}
 }
 
