@@ -63,7 +63,7 @@ jobs:
       - name: Stage package
         shell: pwsh
         run: |
-          $stage = "stage/windows-amd64"
+          $stage = "stage/windows-amd64/Vane"
           New-Item -ItemType Directory -Force -Path "$stage/geo" | Out-Null
           $ver = "${{ github.ref_name }}"
           if (-not $ver.StartsWith("v")) { $ver = "dev" }
@@ -78,7 +78,7 @@ jobs:
             curl.exe -sSL -o "$stage/geo/$f" "${{ env.GEO_BASE }}/$f"
           }
           Copy-Item README.md "$stage/README.md"
-          Compress-Archive -Path "$stage/*" -DestinationPath "vane-windows-amd64.zip" -Force
+          Compress-Archive -Path "$stage" -DestinationPath "vane-windows-amd64.zip" -Force
       - uses: actions/upload-artifact@v4
         with:
           name: vane-windows-amd64
@@ -125,11 +125,12 @@ jobs:
           for f in geosite.dat geoip.dat country.mmdb; do
             curl -sSL -o "$STAGE/geo/$f" "${GEO_BASE}/$f"
           done
-          mkdir -p "pkg/vane-linux-${ARCH}/geo"
-          cp "$STAGE/vane-daemon" "$STAGE/vane-desktop" "$STAGE/mihomo" "pkg/vane-linux-${ARCH}/"
-          cp "$STAGE/geo/"* "pkg/vane-linux-${ARCH}/geo/"
-          cp README.md "pkg/vane-linux-${ARCH}/"
-          tar -C "pkg/vane-linux-${ARCH}" -czf "vane-linux-${ARCH}.tar.gz" .
+          PKG="pkg/vane-linux-${ARCH}/Vane"
+          mkdir -p "$PKG/geo"
+          cp "$STAGE/vane-daemon" "$STAGE/vane-desktop" "$STAGE/mihomo" "$PKG/"
+          cp "$STAGE/geo/"* "$PKG/geo/"
+          cp README.md "$PKG/"
+          tar -C "pkg/vane-linux-${ARCH}" -czf "vane-linux-${ARCH}.tar.gz" Vane
           # .deb package (mihomo + geo live next to binaries under /usr/lib/vane; /usr/bin entries are symlinks)
           DEB="pkg/deb-${ARCH}"
           mkdir -p "$DEB/DEBIAN" "$DEB/usr/lib/vane/geo" "$DEB/usr/bin" "$DEB/usr/share/applications" "$DEB/usr/share/icons/hicolor/256x256/apps"
