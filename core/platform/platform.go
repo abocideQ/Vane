@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"os"
 	"syscall"
 )
 
@@ -60,6 +61,18 @@ type Platform interface {
 
 // New returns the Platform implementation for the current operating system.
 func New() Platform { return newPlatform() }
+
+// elevationArgs returns the original command line arguments plus the internal
+// flag telling the elevated child it is replacing the current instance.
+func elevationArgs() []string {
+	args := append([]string{}, os.Args[1:]...)
+	for _, a := range args {
+		if a == "--replace-instance" {
+			return args
+		}
+	}
+	return append(args, "--replace-instance")
+}
 
 // OpenURL opens an http(s) URL with the system default browser.
 func OpenURL(rawURL string) error { return openURL(rawURL) }

@@ -144,7 +144,7 @@ type dnsFallbackFilter struct {
 	GeoIPCode string `yaml:"geoip-code"`
 }
 
-var defaultSelfProcesses = []string{"vane.exe", "vane-daemon.exe", "vane-desktop.exe", "vane", "vane-daemon", "vane-desktop"}
+var defaultSelfProcesses = []string{"Vane.exe", "Vane", "vane-daemon.exe", "vane-daemon"}
 
 // GenerateConfig renders a clean runtime.yaml. It never copies airport dns /
 // tun / rules; mode is always "rule".

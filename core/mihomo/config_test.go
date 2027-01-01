@@ -29,7 +29,7 @@ func generateSample(t *testing.T, mutate func(*ConfigOptions)) ([]byte, map[stri
 		Proxies:            proxies,
 		SelectedNode:       "US 洛杉矶 01",
 		GuardProcesses:     []string{"cloudflared.exe", "tailscaled.exe"},
-		SelfProcesses:      []string{"vane.exe", "vane-daemon.exe"},
+		SelfProcesses:      []string{"Vane.exe", "vane-daemon.exe"},
 		FakeIPFilter:       []string{"*.lan", "+.argotunnel.com", "+.tailscale.com"},
 		RouteExclude:       []string{"10.0.0.0/8", "100.64.0.0/10", "192.168.50.0/24"},
 		SmartFallbackProxy: false,
@@ -97,7 +97,7 @@ func TestConfigCoreInvariants(t *testing.T) {
 	}
 	// process rules contain self and guards
 	joined := strings.Join(rules, "\n")
-	for _, want := range []string{"PROCESS-NAME,vane.exe,DIRECT", "PROCESS-NAME,cloudflared.exe,DIRECT", "PROCESS-NAME,tailscaled.exe,DIRECT"} {
+	for _, want := range []string{"PROCESS-NAME,Vane.exe,DIRECT", "PROCESS-NAME,cloudflared.exe,DIRECT", "PROCESS-NAME,tailscaled.exe,DIRECT"} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("missing rule %q", want)
 		}

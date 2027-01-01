@@ -184,6 +184,7 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("GET /api/subscriptions", s.handleListSubscriptions)
 	m.HandleFunc("POST /api/subscriptions", s.handleAddSubscription)
 	m.HandleFunc("POST /api/qr/decode", s.handleDecodeQR)
+	m.HandleFunc("POST /api/file/pick", s.handlePickFile)
 	m.HandleFunc("POST /api/subscriptions/{id}/refresh", s.handleRefreshSubscription)
 	m.HandleFunc("PUT /api/subscriptions/{id}/auto-update", s.handleSetSubscriptionAutoUpdate)
 	m.HandleFunc("DELETE /api/subscriptions/{id}", s.handleDeleteSubscription)

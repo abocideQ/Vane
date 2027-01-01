@@ -169,9 +169,9 @@ func (windowsPlatform) RequestElevation() error {
 		return err
 	}
 	var argsPtr *uint16
-	if len(os.Args) > 1 {
-		escaped := make([]string, 0, len(os.Args)-1)
-		for _, a := range os.Args[1:] {
+	if args := elevationArgs(); len(args) > 0 {
+		escaped := make([]string, 0, len(args))
+		for _, a := range args {
 			escaped = append(escaped, syscall.EscapeArg(a))
 		}
 		argsPtr, err = windows.UTF16PtrFromString(strings.Join(escaped, " "))

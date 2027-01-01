@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
-import { api, formatBytes, formatExpire, NodeInfo, Status, Subscription } from '../api'
+import { api, formatBytes, formatExpire, NodeInfo, PickedFile, Status, Subscription } from '../api'
 import { Icon, Modal, Segmented, Spinner } from '../components/ui'
 import type { Notify } from '../App'
 
@@ -41,6 +41,7 @@ export default function NodesView({
   const [qrFileName, setQrFileName] = useState('')
   const [qrLoading, setQrLoading] = useState(false)
   const [qrError, setQrError] = useState('')
+  const [pickingFile, setPickingFile] = useState(false)
   const [adding, setAdding] = useState(false)
   const [busySub, setBusySub] = useState<string | null>(null)
   const [delSub, setDelSub] = useState<string | null>(null)
@@ -88,7 +89,31 @@ export default function NodesView({
     setQrFileName('')
     setQrLoading(false)
     setQrError('')
+    setPickingFile(false)
     if (fileRef.current) fileRef.current.value = ''
+  }
+
+  const decodeQRDataURL = async (dataURL: string, fileName: string) => {
+    setQrError('')
+    setQrLoading(true)
+    setQrText('')
+    setQrPreview(dataURL)
+    setQrFileName(fileName)
+    try {
+      const res = await api<{ text: string }>('/api/qr/decode', { method: 'POST', body: { image: dataURL } })
+      const text = (res.text || '').trim()
+      if (!text) throw new Error('未识别到二维码内容')
+      setQrText(text)
+      notify(isHTTPURL(text) ? '识别成功：已识别为订阅链接' : '识别成功：已识别为节点内容', 'success')
+    } catch (e: any) {
+      setQrPreview('')
+      setQrFileName('')
+      const msg = e?.message || '二维码识别失败'
+      setQrError(msg)
+      notify(msg, 'error')
+    } finally {
+      setQrLoading(false)
+    }
   }
 
   const handleQRFile = async (file: File | null) => {
@@ -107,27 +132,58 @@ export default function NodesView({
       notify(msg, 'error')
       return
     }
-    setQrError('')
-    setQrLoading(true)
-    setQrText('')
-    setQrFileName(file.name)
     try {
       const dataURL = await readFileAsDataURL(file)
-      setQrPreview(dataURL)
-      const res = await api<{ text: string }>('/api/qr/decode', { method: 'POST', body: { image: dataURL } })
-      const text = (res.text || '').trim()
-      if (!text) throw new Error('未识别到二维码内容')
-      setQrText(text)
-      notify(isHTTPURL(text) ? '识别成功：已识别为订阅链接' : '识别成功：已识别为节点内容', 'success')
+      await decodeQRDataURL(dataURL, file.name)
     } catch (e: any) {
-      setQrPreview('')
-      setQrFileName('')
-      const msg = e?.message || '二维码识别失败'
+      const msg = e?.message || '读取图片失败'
       setQrError(msg)
       notify(msg, 'error')
     } finally {
-      setQrLoading(false)
       if (fileRef.current) fileRef.current.value = ''
+    }
+  }
+
+  const pickQRImage = async () => {
+    if (pickingFile || qrLoading) return
+    setPickingFile(true)
+    try {
+      const picked = await api<PickedFile>('/api/file/pick', { method: 'POST', body: { kind: 'image' } })
+      if (picked.canceled) return
+      if (!picked.dataUrl) throw new Error('未获取到图片')
+      await decodeQRDataURL(picked.dataUrl, picked.name || '二维码图片')
+    } catch (e: any) {
+      if (e?.status === 501) {
+        fileRef.current?.click()
+        return
+      }
+      const msg = e?.message || '选择图片失败'
+      setQrError(msg)
+      notify(msg, 'error')
+    } finally {
+      setPickingFile(false)
+    }
+  }
+
+  const pickTextFile = async () => {
+    if (pickingFile) return
+    setPickingFile(true)
+    try {
+      const picked = await api<PickedFile>('/api/file/pick', { method: 'POST', body: { kind: 'text' } })
+      if (picked.canceled) return
+      const text = picked.text || ''
+      setContent(text)
+      if (!name.trim() && picked.name) setName(picked.name.replace(/\.[^.]+$/, ''))
+      setTab('paste')
+      notify(`已读取 ${picked.name || '文件'}，确认后点击「添加」`, 'success')
+    } catch (e: any) {
+      if (e?.status === 501) {
+        fileRef.current?.click()
+        return
+      }
+      notify(`选择文件失败：${e?.message || e}`, 'error')
+    } finally {
+      setPickingFile(false)
     }
   }
 
@@ -544,7 +600,7 @@ export default function NodesView({
                 className="hidden"
                 onChange={(e) => onFile(e.target.files?.[0] || null)}
               />
-              <button className="btn-ghost btn-sm mt-3" onClick={() => fileRef.current?.click()}>
+              <button className="btn-ghost btn-sm mt-3" disabled={pickingFile} onClick={pickTextFile}>
                 选择文件
               </button>
             </div>
@@ -591,7 +647,7 @@ export default function NodesView({
                   className="hidden"
                   onChange={(e) => handleQRFile(e.target.files?.[0] || null)}
                 />
-                <button className="btn-ghost btn-sm mt-3" disabled={qrLoading} onClick={() => fileRef.current?.click()}>
+                <button className="btn-ghost btn-sm mt-3" disabled={qrLoading || pickingFile} onClick={pickQRImage}>
                   {qrPreview ? '重新选择图片' : '选择图片'}
                 </button>
               </div>

@@ -393,7 +393,7 @@ func MatchProcess(proc string, guarded map[string]bool) bool {
 // SelfProcessNames returns the executable names that must never be disconnected
 // nor routed through the proxy.
 func SelfProcessNames() []string {
-	names := []string{"vane", "vane.exe", "vane-daemon", "vane-daemon.exe", "vane-desktop", "vane-desktop.exe"}
+	names := []string{"Vane.exe", "Vane", "vane-daemon.exe", "vane-daemon"}
 	if exe, err := os.Executable(); err == nil {
 		names = append(names, filepath.Base(exe))
 	}

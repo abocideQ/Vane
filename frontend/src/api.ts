@@ -47,6 +47,14 @@ export interface Status {
   latestVersion?: string
 }
 
+export interface PickedFile {
+  name?: string
+  size?: number
+  dataUrl?: string
+  text?: string
+  canceled?: boolean
+}
+
 export interface UpdateAsset {
   name: string
   size: number

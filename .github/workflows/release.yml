@@ -68,7 +68,7 @@ jobs:
           $ver = "${{ github.ref_name }}"
           if (-not $ver.StartsWith("v")) { $ver = "dev" }
           $env:CGO_ENABLED = "0"
-          go build -trimpath -ldflags "-s -w -H windowsgui -X main.version=$ver" -o "$stage/vane-desktop.exe" ./cmd/vane-desktop
+          go build -trimpath -ldflags "-s -w -H windowsgui -X main.version=$ver" -o "$stage/Vane.exe" ./cmd/vane
           go build -trimpath -ldflags "-s -w -X main.version=$ver" -o "$stage/vane-daemon.exe" ./cmd/vane-daemon
           curl.exe -sSL -o vane.zip "https://github.com/MetaCubeX/mihomo/releases/download/${{ env.MIHOMO_VERSION }}/mihomo-windows-amd64-${{ env.MIHOMO_VERSION }}.zip"
           Expand-Archive -Path vane.zip -DestinationPath mihomo-extract -Force
@@ -118,36 +118,37 @@ jobs:
           mkdir -p "$STAGE/geo"
           export CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH"
           go build -trimpath -ldflags "-s -w -X main.version=$VER" -o "$STAGE/vane-daemon" ./cmd/vane-daemon
-          go build -tags purego -trimpath -ldflags "-s -w -X main.version=$VER" -o "$STAGE/vane-desktop" ./cmd/vane-desktop
+          go build -tags purego -trimpath -ldflags "-s -w -X main.version=$VER" -o "$STAGE/Vane" ./cmd/vane
           curl -sSL -o mihomo.gz "https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VERSION}/mihomo-linux-${ARCH}-${MIHOMO_VERSION}.gz"
           gunzip -c mihomo.gz > "$STAGE/mihomo"
-          chmod +x "$STAGE/mihomo" "$STAGE/vane-daemon" "$STAGE/vane-desktop"
+          chmod +x "$STAGE/mihomo" "$STAGE/vane-daemon" "$STAGE/Vane"
           for f in geosite.dat geoip.dat country.mmdb; do
             curl -sSL -o "$STAGE/geo/$f" "${GEO_BASE}/$f"
           done
           PKG="pkg/vane-linux-${ARCH}/Vane"
           mkdir -p "$PKG/geo"
-          cp "$STAGE/vane-daemon" "$STAGE/vane-desktop" "$STAGE/mihomo" "$PKG/"
+          cp "$STAGE/vane-daemon" "$STAGE/Vane" "$STAGE/mihomo" "$PKG/"
           cp "$STAGE/geo/"* "$PKG/geo/"
           cp README.md "$PKG/"
           tar -C "pkg/vane-linux-${ARCH}" -czf "vane-linux-${ARCH}.tar.gz" Vane
           # .deb package (mihomo + geo live next to binaries under /usr/lib/vane; /usr/bin entries are symlinks)
           DEB="pkg/deb-${ARCH}"
           mkdir -p "$DEB/DEBIAN" "$DEB/usr/lib/vane/geo" "$DEB/usr/bin" "$DEB/usr/share/applications" "$DEB/usr/share/icons/hicolor/256x256/apps"
-          cp "$STAGE/vane-desktop" "$STAGE/vane-daemon" "$STAGE/mihomo" "$DEB/usr/lib/vane/"
+          cp "$STAGE/Vane" "$STAGE/vane-daemon" "$STAGE/mihomo" "$DEB/usr/lib/vane/"
           cp "$STAGE/geo/"* "$DEB/usr/lib/vane/geo/"
           cp assets/icon.png "$DEB/usr/share/icons/hicolor/256x256/apps/vane.png"
-          ln -s /usr/lib/vane/vane-desktop "$DEB/usr/bin/vane-desktop"
+          ln -s /usr/lib/vane/Vane "$DEB/usr/bin/Vane"
           ln -s /usr/lib/vane/vane-daemon "$DEB/usr/bin/vane-daemon"
-          cat > "$DEB/usr/share/applications/vane.desktop" <<'EOF'
+          cat > "$DEB/usr/share/applications/Vane.desktop" <<'EOF'
           [Desktop Entry]
           Type=Application
           Name=Vane
           Comment=Vane minimal smart proxy
-          Exec=vane-desktop
+          Exec=Vane
           Icon=vane
           Terminal=false
           Categories=Network;
+          StartupWMClass=Vane
           EOF
           cat > "$DEB/DEBIAN/control" <<EOF
           Package: vane
@@ -180,23 +181,24 @@ jobs:
           STAGE="stage/linux-amd64"
           APP="pkg/Vane.AppDir"
           rm -rf "$APP"; mkdir -p "$APP/usr/bin/geo"
-          cp "$STAGE/vane-desktop" "$STAGE/mihomo" "$APP/usr/bin/"
+          cp "$STAGE/Vane" "$STAGE/mihomo" "$APP/usr/bin/"
           cp "$STAGE/geo/"* "$APP/usr/bin/geo/"
           cp assets/icon.png "$APP/vane.png"
-          cat > "$APP/vane.desktop" <<'EOF'
+          cat > "$APP/Vane.desktop" <<'EOF'
           [Desktop Entry]
           Type=Application
           Name=Vane
           Comment=Vane minimal smart proxy
-          Exec=vane-desktop
+          Exec=Vane
           Icon=vane
           Terminal=false
           Categories=Network;
+          StartupWMClass=Vane
           EOF
           cat > "$APP/AppRun" <<'EOF'
           #!/bin/sh
           HERE="$(dirname "$(readlink -f "$0")")"
-          exec "$HERE/usr/bin/vane-desktop" "$@"
+          exec "$HERE/usr/bin/Vane" "$@"
           EOF
           chmod +x "$APP/AppRun"
           curl -sSL -o appimagetool.AppImage "https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage"

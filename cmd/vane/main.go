@@ -1,14 +1,16 @@
-// Command vane-desktop is Vane's Wails desktop shell.
+// Command Vane is Vane's Wails desktop shell.
 //
 // It runs the same Go core and local HTTP/WS API as vane-daemon, embeds the
-// same React UI, keeps a system tray icon, and destroys the WebView window on
-// close so that only the Go core + tray remain in memory. Clicking the tray
-// icon recreates the window on demand.
+// same React UI and keeps a system tray icon. On Windows closing the main
+// window destroys the WebView but keeps the tray resident; on Linux the window
+// is hidden instead so the tray and application stay alive. Clicking the tray
+// icon or launching Vane again restores/recreates the window.
 package main
 
 import (
 	"bytes"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io/fs"
@@ -37,36 +39,111 @@ import (
 
 var version = "0.1.0"
 
+const singleInstanceID = "com.vane.app"
+
 type desktop struct {
 	app       *application.App
 	core      *api.App
 	apiServer *api.Server
 	apiAddr   string
+	assets    http.Handler
 
 	mu       sync.Mutex
+	windowMu sync.Mutex
 	win      *application.WebviewWindow
 	tray     *application.SystemTray
 	shutdown sync.Once
+	ready    chan struct{}
 }
 
 func main() {
 	var (
-		dataDir = flag.String("data-dir", "", "data directory (default: OS config dir / Vane)")
-		mihomo  = flag.String("mihomo", "", "path to the official mihomo binary")
-		showVer = flag.Bool("version", false, "print version and exit")
+		dataDir         = flag.String("data-dir", "", "data directory (default: OS config dir / Vane)")
+		mihomo          = flag.String("mihomo", "", "path to the official mihomo binary")
+		showVer         = flag.Bool("version", false, "print version and exit")
+		replaceInstance = flag.Bool("replace-instance", false, "internal: wait for the previous instance to exit before starting")
 	)
 	flag.Parse()
 	if *showVer {
-		fmt.Println("vane-desktop", version)
+		fmt.Println("Vane", version)
 		return
 	}
 	api.Version = version
 	logger := log.New(os.Stderr, "[vane] ", log.LstdFlags)
 
-	core, err := api.NewApp(api.Options{DataDir: *dataDir, MihomoPath: *mihomo})
-	if err != nil {
-		logger.Fatalf("init vane: %v", err)
+	d := &desktop{ready: make(chan struct{})}
+
+	// When relaunched elevated (TUN mode on Windows / pkexec on Linux), wait
+	// until the old instance has released the data store before acquiring the
+	// single-instance lock and starting the new core.
+	var preloadedCore *api.App
+	if *replaceInstance {
+		preloadedCore = waitForCore(logger, *dataDir, *mihomo)
+		// Give the old process the last milliseconds it needs to exit after
+		// closing the store so the Wails single-instance lock is free.
+		time.Sleep(400 * time.Millisecond)
 	}
+
+	winOptions := application.WindowsOptions{
+		// Closing the main window destroys its WebView but keeps the tray
+		// resident. The app only exits from the tray "退出 Vane" menu item.
+		DisableQuitOnLastWindowClosed: true,
+	}
+	// Optional WebView2 remote debugging hook for real-desktop E2E verification:
+	//   VANE_WEBVIEW_DEBUG_PORT=9333 Vane.exe
+	if port := strings.TrimSpace(os.Getenv("VANE_WEBVIEW_DEBUG_PORT")); port != "" {
+		winOptions.AdditionalBrowserArgs = []string{"--remote-debugging-port=" + port}
+	}
+
+	// Create the Wails application first: its single-instance lock runs before
+	// core startup / DB locking, so a second launch only hands off to the
+	// running instance and exits instead of starting another Vane core.
+	d.app = application.New(application.Options{
+		Name:        "Vane",
+		Description: "极简 · 智能 · 零打断代理客户端",
+		Icon:        assets.IconPNG,
+		Windows:     winOptions,
+		Linux: application.LinuxOptions{
+			DisableQuitOnLastWindowClosed: true,
+			ProgramName:                   "Vane",
+			ApplicationID:                 singleInstanceID,
+		},
+		SingleInstance: &application.SingleInstanceOptions{
+			UniqueID: singleInstanceID,
+			ExitCode: 0,
+			OnSecondInstanceLaunch: func(_ application.SecondInstanceData) {
+				go func() {
+					<-d.ready
+					d.showWindow()
+				}()
+			},
+		},
+		Assets: application.AssetOptions{
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				d.mu.Lock()
+				h := d.assets
+				d.mu.Unlock()
+				if h == nil {
+					http.Error(w, "Vane is starting", http.StatusServiceUnavailable)
+					return
+				}
+				h.ServeHTTP(w, r)
+			}),
+		},
+		OnShutdown: func() {
+			d.cleanup()
+		},
+	})
+
+	core := preloadedCore
+	if core == nil {
+		var err error
+		core, err = api.NewApp(api.Options{DataDir: *dataDir, MihomoPath: *mihomo})
+		if err != nil {
+			logger.Fatalf("init vane: %v", err)
+		}
+	}
+	d.core = core
 	ctx := context.Background()
 	if err := core.Start(ctx); err != nil {
 		logger.Fatalf("start vane: %v", err)
@@ -80,38 +157,24 @@ func main() {
 		cancel()
 		logger.Fatalf("start local API: %v", err)
 	}
-	apiAddr := apiServer.Addr()
+	d.apiServer = apiServer
+	d.apiAddr = apiServer.Addr()
 	core.AddShutdownHook(func(ctx context.Context) {
 		_ = apiServer.Shutdown(ctx)
 	})
 
-	d := &desktop{core: core, apiServer: apiServer, apiAddr: apiAddr}
+	d.mu.Lock()
+	d.assets = desktopAssetHandler(d.apiAddr, core.APIToken())
+	d.mu.Unlock()
 
-	winOptions := application.WindowsOptions{
-		// Closing the main window destroys its WebView but keeps the tray
-		// resident. The app only exits from the tray "退出 Vane" menu item.
-		DisableQuitOnLastWindowClosed: true,
-	}
-	// Optional WebView2 remote debugging hook for real-desktop E2E verification:
-	//   VANE_WEBVIEW_DEBUG_PORT=9333 vane-desktop.exe
-	if port := strings.TrimSpace(os.Getenv("VANE_WEBVIEW_DEBUG_PORT")); port != "" {
-		winOptions.AdditionalBrowserArgs = []string{"--remote-debugging-port=" + port}
-	}
-	d.app = application.New(application.Options{
-		Name:        "Vane",
-		Description: "极简 · 智能 · 零打断代理客户端",
-		Icon:        assets.IconPNG,
-		Windows:     winOptions,
-		Assets: application.AssetOptions{
-			Handler: desktopAssetHandler(apiAddr, core.APIToken()),
-		},
-		OnShutdown: func() {
-			d.cleanup()
-		},
-	})
+	// Use the real OS file picker for desktop builds. This bypasses WebView2's
+	// HTML file dialog, which can fail to open when Vane runs elevated (TUN
+	// mode needs administrator rights on Windows).
+	core.SetFilePicker(d.pickFile)
 
 	d.setupTray()
 	d.showWindow()
+	close(d.ready)
 
 	// Test hook: reopen the window after N ms (used to verify close->recreate
 	// on demand without simulating a tray click).
@@ -136,6 +199,22 @@ func main() {
 		logger.Printf("wails run: %v", err)
 	}
 	d.cleanup()
+}
+
+// waitForCore retries opening the data store while an old instance (being
+// replaced by an elevated relaunch) is still shutting down.
+func waitForCore(logger *log.Logger, dataDir, mihomo string) *api.App {
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		core, err := api.NewApp(api.Options{DataDir: dataDir, MihomoPath: mihomo})
+		if err == nil {
+			return core
+		}
+		if time.Now().After(deadline) {
+			logger.Fatalf("init vane: %v", err)
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
 }
 
 // desktopAssetHandler serves the embedded frontend and injects the loopback API
@@ -182,6 +261,29 @@ func desktopAssetHandler(apiAddr, apiToken string) http.Handler {
 	})
 }
 
+func (d *desktop) pickFile(_ context.Context, kind string) (string, error) {
+	if d.app == nil {
+		return "", errors.New("桌面界面尚未就绪")
+	}
+	dlg := d.app.Dialog.OpenFile()
+	switch kind {
+	case "image":
+		dlg.SetTitle("选择二维码图片").
+			AddFilter("图片 (*.png; *.jpg; *.jpeg; *.gif)", "*.png;*.jpg;*.jpeg;*.gif")
+	default:
+		dlg.SetTitle("选择订阅文件").
+			AddFilter("配置文件", "*.yaml;*.yml;*.json;*.conf;*.txt;*.ini;*.cfg").
+			AddFilter("所有文件", "*.*")
+	}
+	d.mu.Lock()
+	w := d.win
+	d.mu.Unlock()
+	if w != nil {
+		dlg.AttachToWindow(w)
+	}
+	return dlg.PromptForSingleSelection()
+}
+
 func (d *desktop) setupTray() {
 	tray := d.app.SystemTray.New()
 	tray.SetIcon(assets.IconPNG)
@@ -206,12 +308,16 @@ func (d *desktop) setupTray() {
 }
 
 // showWindow recreates the WebView window if it was destroyed on close,
-// otherwise brings the existing window to the front.
+// otherwise restores it (including from minimized) and brings it to the front.
 func (d *desktop) showWindow() {
+	d.windowMu.Lock()
+	defer d.windowMu.Unlock()
+
 	d.mu.Lock()
 	w := d.win
 	d.mu.Unlock()
 	if w != nil {
+		w.UnMinimise()
 		w.Show()
 		w.Focus()
 		return
@@ -272,21 +378,31 @@ func (d *desktop) createWindow() {
 			Icon: assets.IconPNG,
 		},
 	})
-	w.OnWindowEvent(events.Common.WindowClosing, func(*application.WindowEvent) {
-		// Do not cancel: the native window is destroyed and WebView memory freed.
-		d.mu.Lock()
-		if d.win == w {
-			d.win = nil
-		}
-		d.mu.Unlock()
-		// Give Chromium a moment to exit, then release Go heap pages to the OS.
-		go func() {
-			time.Sleep(600 * time.Millisecond)
-			runtime.GC()
-			debug.FreeOSMemory()
-			platform.TrimWorkingSet()
-		}()
-	})
+
+	if runtime.GOOS == "linux" {
+		// GTK's native window destruction is fragile when recreating WebViews;
+		// hide instead and keep the tray + core alive. Tray click shows again.
+		w.RegisterHook(events.Common.WindowClosing, func(e *application.WindowEvent) {
+			e.Cancel()
+			w.Hide()
+		})
+	} else {
+		w.OnWindowEvent(events.Common.WindowClosing, func(*application.WindowEvent) {
+			// Do not cancel: the native window is destroyed and WebView memory freed.
+			d.mu.Lock()
+			if d.win == w {
+				d.win = nil
+			}
+			d.mu.Unlock()
+			// Give Chromium a moment to exit, then release Go heap pages to the OS.
+			go func() {
+				time.Sleep(600 * time.Millisecond)
+				runtime.GC()
+				debug.FreeOSMemory()
+				platform.TrimWorkingSet()
+			}()
+		})
+	}
 	w.Center()
 	d.mu.Lock()
 	d.win = w
@@ -327,7 +443,7 @@ func (d *desktop) switchMode(m mode.Mode) {
 	if tray != nil {
 		tray.SetTooltip(fmt.Sprintf("Vane · %s", modeLabel(m)))
 	}
-	d.core.Logs().Infof("[vane] 托盘切换为 %s (%.1fms, 踢断 %d)", m, res.ElapsedMs, res.Closed)
+	d.core.Logs().Infof("[vane] 托盘切换至 %s (%.1fms, 踢断 %d)", m, res.ElapsedMs, res.Closed)
 }
 
 func modeLabel(m mode.Mode) string {

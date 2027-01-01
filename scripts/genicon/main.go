@@ -1,5 +1,5 @@
 // Command genicon generates Vane's brand icons (SVG, PNG, multi-size ICO)
-// and the Windows x64 COFF resource (.syso) so vane-desktop.exe embeds its
+// and the Windows x64 COFF resource (.syso) so Vane.exe embeds its
 // icon natively without external tools.
 package main
 
@@ -102,7 +102,7 @@ func run() error {
 
 	// 4. Build Windows x64 COFF .syso embedding RT_ICON + RT_GROUP_ICON.
 	sysoBytes := buildWindowsAMD64Syso(sizes, pngFrames)
-	if err := os.WriteFile(filepath.Join("cmd", "vane-desktop", "rsrc_windows_amd64.syso"), sysoBytes, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join("cmd", "vane", "rsrc_windows_amd64.syso"), sysoBytes, 0o644); err != nil {
 		return err
 	}
 	return nil
@@ -242,12 +242,12 @@ func buildICO(sizes []int, frames [][]byte) []byte {
 		if sz >= 256 {
 			dim = 0
 		}
-		buf.WriteByte(dim)                                           // bWidth
-		buf.WriteByte(dim)                                           // bHeight
-		buf.WriteByte(0)                                             // bColorCount
-		buf.WriteByte(0)                                             // bReserved
-		_ = binary.Write(&buf, binary.LittleEndian, uint16(1))       // wPlanes
-		_ = binary.Write(&buf, binary.LittleEndian, uint16(32))      // wBitCount
+		buf.WriteByte(dim)                                      // bWidth
+		buf.WriteByte(dim)                                      // bHeight
+		buf.WriteByte(0)                                        // bColorCount
+		buf.WriteByte(0)                                        // bReserved
+		_ = binary.Write(&buf, binary.LittleEndian, uint16(1))  // wPlanes
+		_ = binary.Write(&buf, binary.LittleEndian, uint16(32)) // wBitCount
 		_ = binary.Write(&buf, binary.LittleEndian, uint32(len(frames[i])))
 		_ = binary.Write(&buf, binary.LittleEndian, offset)
 		offset += uint32(len(frames[i]))
@@ -365,7 +365,7 @@ func buildWindowsAMD64Syso(sizes []int, frames [][]byte) []byte {
 	// Data entries & blobs.
 	for i, b := range blobs {
 		eOff := offDataEntries[i]
-		putU32(eOff, offBlobs[i])    // OffsetToData (relocated via IMAGE_REL_AMD64_ADDR32NB)
+		putU32(eOff, offBlobs[i]) // OffsetToData (relocated via IMAGE_REL_AMD64_ADDR32NB)
 		putU32(eOff+4, uint32(len(b)))
 		copy(rsrc[offBlobs[i]:], b)
 	}

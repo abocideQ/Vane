@@ -168,8 +168,8 @@ func TestUpdatedPresetsAndSnapshot(t *testing.T) {
 
 func TestSelfProcessSet(t *testing.T) {
 	set := SelfProcessSet()
-	if !MatchProcess("vane.exe", set) || !MatchProcess("vane-daemon", set) || !MatchProcess("vane-desktop.exe", set) {
-		t.Errorf("self process set missing vane names: %v", SelfProcessNames())
+	if !MatchProcess("Vane.exe", set) || !MatchProcess("Vane", set) || !MatchProcess("vane-daemon", set) || !MatchProcess("vane-daemon.exe", set) {
+		t.Errorf("self process set missing Vane names: %v", SelfProcessNames())
 	}
 	if MatchProcess("chrome.exe", set) {
 		t.Errorf("chrome should not be self process")

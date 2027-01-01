@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"image"
 	"image/color"
 	"image/png"
@@ -1000,6 +1001,57 @@ func testReleaseAssetName() string {
 		return "vane-linux-" + runtime.GOARCH + ".AppImage"
 	default:
 		return "vane-" + runtime.GOOS + "-" + runtime.GOARCH + ".tar.gz"
+	}
+}
+
+func TestPickFileAPI(t *testing.T) {
+	app := newTestApp(t, newFakePlatform())
+	c := newAPIClient(t, app)
+
+	// Without a desktop picker hook the frontend falls back to <input type=file>.
+	if code, _ := c.req("POST", "/api/file/pick", map[string]string{"kind": "image"}); code != http.StatusNotImplemented {
+		t.Fatalf("expected 501 without picker, got %d", code)
+	}
+
+	dir := t.TempDir()
+	imgPath := filepath.Join(dir, "qr.png")
+	imgData := []byte("\x89PNG\r\n\x1a\nfake-png-data")
+	if err := os.WriteFile(imgPath, imgData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	textPath := filepath.Join(dir, "sub.txt")
+	if err := os.WriteFile(textPath, []byte("vless://example"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	app.SetFilePicker(func(_ context.Context, kind string) (string, error) {
+		switch kind {
+		case "image":
+			return imgPath, nil
+		case "text":
+			return textPath, nil
+		default:
+			return "", errors.New("unsupported kind")
+		}
+	})
+
+	var picked PickedFile
+	c.mustOK("POST", "/api/file/pick", map[string]string{"kind": "image"}, &picked)
+	if picked.Name != "qr.png" || picked.Canceled || !strings.HasPrefix(picked.DataURL, "data:image/png;base64,") {
+		t.Fatalf("unexpected image pick: %+v", picked)
+	}
+	c.mustOK("POST", "/api/file/pick", map[string]string{"kind": "text"}, &picked)
+	if picked.Name != "sub.txt" || picked.Text != "vless://example" {
+		t.Fatalf("unexpected text pick: %+v", picked)
+	}
+
+	app.SetFilePicker(func(_ context.Context, _ string) (string, error) { return "", nil })
+	var canceled PickedFile
+	c.mustOK("POST", "/api/file/pick", map[string]string{"kind": "image"}, &canceled)
+	if !canceled.Canceled || canceled.Name != "" || canceled.DataURL != "" {
+		t.Fatalf("unexpected canceled result: %+v", canceled)
+	}
+	if code, _ := c.req("POST", "/api/file/pick", map[string]string{"kind": "binary"}); code != http.StatusBadRequest {
+		t.Errorf("invalid kind should return 400, got %d", code)
 	}
 }
 

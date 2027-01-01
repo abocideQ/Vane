@@ -29,7 +29,8 @@ if [ ! -f "$ICON_DIR/vane.png" ]; then
   rm -rf "$tmpdir"
 fi
 
-cat > "$APP_DIR/vane.desktop" <<EOF
+rm -f "$APP_DIR/Vane.desktop"
+cat > "$APP_DIR/Vane.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Vane
@@ -51,5 +52,5 @@ fi
 echo "已安装到应用菜单: Vane"
 echo "  程序: $TARGET"
 echo "  图标: $ICON_DIR/vane.png"
-echo "  启动器: $APP_DIR/vane.desktop"
+echo "  启动器: $APP_DIR/Vane.desktop"
 echo "若无法直接运行，请安装 FUSE: sudo apt install libfuse2t64（Ubuntu 24.04）或 libfuse2"

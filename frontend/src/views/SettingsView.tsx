@@ -227,8 +227,8 @@ export default function SettingsView({
     const n = selectedAsset.toLowerCase()
     if (n.endsWith('.deb')) return '安装方式：sudo apt install ./文件名'
     if (n.endsWith('.appimage')) return '使用方式：chmod +x 后直接运行，或运行 scripts/install-appimage.sh 集成应用菜单与图标'
-    if (n.endsWith('.zip')) return '解压得到 Vane 目录，运行其中的 vane-desktop.exe'
-    if (n.endsWith('.tar.gz')) return '解压得到 Vane 目录，运行其中的 vane-desktop'
+    if (n.endsWith('.zip')) return '解压得到 Vane 目录，运行其中的 Vane.exe'
+    if (n.endsWith('.tar.gz')) return '解压得到 Vane 目录，运行其中的 Vane'
     return '下载完成后按发布说明安装并重新启动 Vane'
   })()
 

@@ -83,6 +83,7 @@ type App struct {
 	updateCheckMu sync.Mutex
 	updateMu      sync.Mutex
 	updateInfo    *update.Info
+	filePicker    FilePickerFunc
 
 	mu       sync.RWMutex
 	settings store.Settings

@@ -22,17 +22,17 @@
 ## 2. P0 阻塞性代码缺陷整改清单（必须全部修复）
 
 ### [P0-1] 桌面版跨源 API 漏挂 CORS 中间件，且本地 API 缺乏防跨站安全保护
-- **问题位置**：`core/api/server.go`（L45-L68）、`cmd/vane-desktop/main.go`（L120）、`frontend/src/api.ts`
+- **问题位置**：`core/api/server.go`（L45-L68）、`cmd/vane/main.go`（L120）、`frontend/src/api.ts`
 - **根因**：`Server` 已定义含 CORS 与 `OPTIONS` 预检的 `s.Handler()`，但 `Start()` 中初始化 `http.Server` 时写成了 `Handler: s.mux`，导致 Wails 桌面版从自定义 Origin 跨源请求 `http://127.0.0.1:<port>` 的全部 `PUT / POST / DELETE` 接口被预检拦截失败（此前 E2E 测试仅覆盖了同源的 `vane-daemon`，未暴露此问题）。
 - **整改要求**：
   1. `Server.Start()` 必须挂载 `Handler: s.Handler()`。
   2. **同步封堵本地 API 跨站漏洞**：禁止无条件返回 `Access-Control-Allow-Origin: *`（否则任意公网网页打开浏览器即可通过 JS 窃取用户订阅链接或篡改 `onRoute` 脚本）。
   3. 仅允许 Wails Origin 与 `localhost` / `127.0.0.1` 白名单 Origin，并在启动时生成随机 `X-Vane-Token`，通过 `desktopAssetHandler`（及 `vane-daemon`）注入 `index.html`，由 `frontend/src/api.ts` 在所有 HTTP/WS 请求中携带校验。
-- **回归验证**：在 `vane-desktop` 实机窗口中点击三档模式切换、接管切换、添加订阅、保存脚本均 200 成功；新增自动化单测覆盖跨源 `OPTIONS` 预检、非法 Origin 拒绝与缺失 Token 返回 401。
+- **回归验证**：在 `Vane` 实机窗口中点击三档模式切换、接管切换、添加订阅、保存脚本均 200 成功；新增自动化单测覆盖跨源 `OPTIONS` 预检、非法 Origin 拒绝与缺失 Token 返回 401。
 
 ### [P0-2] Linux 普通用户运行 Smart Router 调用 `SO_MARK` 必报 `EPERM` 导致直连瘫痪
 - **问题位置**：`core/platform/netif_linux.go`（L79-L90）
-- **根因**：`NewDirectDialFunc` 对每个直连 socket 强制执行 `syscall.SetsockoptInt(..., SO_MARK, mark)`，失败时直接 `return serr`。但 Linux 下仅对 `mihomo` 二进制授予了 `cap_net_admin`，普通用户运行的 `vane-desktop` / `vane-daemon` 并无该能力，导致 Smart Router 的国内 DNS 查询与全部直连探测 100% 失败。
+- **根因**：`NewDirectDialFunc` 对每个直连 socket 强制执行 `syscall.SetsockoptInt(..., SO_MARK, mark)`，失败时直接 `return serr`。但 Linux 下仅对 `mihomo` 二进制授予了 `cap_net_admin`，普通用户运行的 `Vane` / `vane-daemon` 并无该能力，导致 Smart Router 的国内 DNS 查询与全部直连探测 100% 失败。
 - **整改要求**：
   1. 当 `SetsockoptInt(SO_MARK)` 返回 `syscall.EPERM` 或 `syscall.EACCES` 时，降级忽略错误（此时由第 1 层 `PROCESS-NAME` 进程白名单兜底防回环），并仅记录一次低级别提示日志。
   2. 新增单元测试或非特权 Linux 环境验证：普通用户启动后，Smart Router 国内 DNS 查询与直连探测均正常工作。
@@ -42,7 +42,7 @@
 - **根因**：`NewDirectDialFunc` 在程序启动时一次性调用 `PhysicalInterface()` 并将旧物理网卡 IPv4 静态缓存在闭包中作为 `d.LocalAddr`。笔记本切换 Wi-Fi、插拔网线、连手机热点或休眠唤醒后旧 IP 失效，所有直连必报 `bind` 错误且无法自愈；同时绑定 IPv4 `LocalAddr` 会导致 IPv6 与 `127.0.0.1` 回环目标连接失败。
 - **整改要求**：
   1. 移除启动期静态 `LocalAddr` 闭包缓存。
-  2. Windows 防回环优先依赖第 1 层 `PROCESS-NAME,vane-desktop.exe,DIRECT`（及 `vane-daemon.exe` / `vane.exe`）。如需物理网卡出口绑定，须动态查询（带短 TTL 缓存，拨号失败立即失效重探），且对 loopback 与 IPv6 目标直接跳过绑定。
+  2. Windows 防回环优先依赖第 1 层 `PROCESS-NAME,Vane.exe,DIRECT`（及 `vane-daemon.exe` / `Vane.exe`）。如需物理网卡出口绑定，须动态查询（带短 TTL 缓存，拨号失败立即失效重探），且对 loopback 与 IPv6 目标直接跳过绑定。
 
 ### [P0-4] Windows「以管理员身份重启」未退出旧实例，必撞 `bbolt` 文件锁失败
 - **问题位置**：`core/platform/platform_windows.go`（L154-L169）、`core/api/app.go`（L880-L883）
@@ -170,6 +170,6 @@
 开发方完成整改后，须一次性提交以下交付物供复验：
 1. **代码与回归测试**：
    - `go test -race ./...` 100% 通过，且新增以下回归测试：CORS/Origin 白名单与 Token 鉴权、Linux 非特权 `SO_MARK` 降级、竞速落败连接防泄漏、`localhost`/`::1` 短路直连、系统代理模式下改端口同步刷新。
-2. **Wails 桌面版实机验证**：确认 `vane-desktop.exe` 跨源执行模式切换、接管切换、订阅添加、脚本保存与管理员提权重启（旧进程优雅退出、无锁冲突）全部畅通。
+2. **Wails 桌面版实机验证**：确认 `Vane.exe` 跨源执行模式切换、接管切换、订阅添加、脚本保存与管理员提权重启（旧进程优雅退出、无锁冲突）全部畅通。
 3. **AC-01 实机证据包**：真实管理员 TUN 环境下 `cloudflared tunnel` 60 秒连续探活（100% 成功）+ 连续 10 次模式热切 0 断连的日志与录屏。
 4. **刷新后的 UI 截图集**：更新 `docs/screenshots/` 下全部桌面端（1440px）与移动端截图，验证符合第 4 章 Gemini 极简规范且无遮挡、无冗余术语。

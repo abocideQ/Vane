@@ -35,7 +35,7 @@
 ```text
 Vane/
 ├── cmd/
-│   ├── vane-desktop/            # Wails 桌面入口、系统托盘管理、窗口按需创建与销毁
+│   ├── vane/            # Vane 桌面入口（构建产物 Vane/Vane.exe）、系统托盘管理、窗口按需创建与销毁
 │   └── vane-daemon/             # 纯 Go 无头守护进程（内嵌编译后的前端静态资源，适用于无桌面 Linux/服务器/WSL）
 ├── core/
 │   ├── mihomo/                  # mihomo 进程生命周期管理、API 客户端、干净配置生成器 (config_gen.go)
@@ -169,7 +169,7 @@ listeners:
 ```yaml
 rules:
   # === 第 1 层：永不失效置顶守护 ===
-  - PROCESS-NAME,vane.exe,DIRECT           # 防 Smart Router 自身回环（Linux 为 vane / vane-daemon）
+  - PROCESS-NAME,Vane.exe,DIRECT           # 防 Smart Router 自身回环（Linux 为 vane / vane-daemon）
   - PROCESS-NAME,cloudflared.exe,DIRECT    # 动态展开所有启用的守护进程
   - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
   - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
@@ -261,7 +261,7 @@ rules:
 #### 1. 防回环硬性保证（至关重要）
 Smart Router 自己发起的直连探测与转发流量，绝对禁止再被 TUN 抓回 `mihomo`：
 - **Windows**：
-  1. `vane.exe` / `vane-daemon.exe` 强制置顶在 `mihomo` 第 1 层 `PROCESS-NAME,...,DIRECT`；
+  1. `Vane.exe` / `vane-daemon.exe` 强制置顶在 `mihomo` 第 1 层 `PROCESS-NAME,...,DIRECT`；
   2. 同时在 Dialer 中支持绑定当前默认物理出口网卡（排除 Wintun 虚拟网卡）。
 - **Linux**：
   1. Dialer 的 `net.Dialer.Control` 中调用 `syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_MARK, mark)`，与 `mihomo` 的 `routing-mark` 协同豁免；

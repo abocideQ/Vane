@@ -97,7 +97,7 @@ func (linuxPlatform) RequestElevation() error {
 	if err != nil {
 		return err
 	}
-	args := append([]string{exe}, os.Args[1:]...)
+	args := append([]string{exe}, elevationArgs()...)
 	cmd := exec.Command("pkexec", args...)
 	return cmd.Start()
 }
