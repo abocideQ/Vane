@@ -381,6 +381,13 @@ func (a *App) Start(ctx context.Context) error {
 		})
 	}()
 
+	// Scheduled subscription refresh (every 6h for subscriptions with AutoUpdate).
+	a.wg.Add(1)
+	go func() {
+		defer a.wg.Done()
+		a.subscriptionRefreshLoop(watchCtx)
+	}()
+
 	// Apply persisted takeover state.
 	switch settings.Takeover {
 	case store.TakeoverSystemProxy:
@@ -1132,6 +1139,20 @@ func (a *App) AddCustomGuard(ctx context.Context, processName, name string, doma
 	return rule, nil
 }
 
+// UpdateGuardPresets hot-updates the built-in preset definitions from a JSON
+// array (same schema as assets/presets/tunnel_guard.json), persists them and
+// regenerates runtime.yaml.
+func (a *App) UpdateGuardPresets(ctx context.Context, data []byte) error {
+	if err := a.guardMgr.SetUpdatedPresets(data); err != nil {
+		return err
+	}
+	if err := a.store.SaveGuardState(a.guardMgr.Snapshot()); err != nil {
+		return err
+	}
+	a.logs.Infof("[vane] 已热更新隧道守护预设，共 %d 项", len(a.guardMgr.Presets()))
+	return a.reloadRuntime(ctx)
+}
+
 // RemoveCustomGuard removes a user guard rule.
 func (a *App) RemoveCustomGuard(ctx context.Context, id string) error {
 	if err := a.guardMgr.RemoveCustom(id); err != nil {
@@ -1340,6 +1361,73 @@ func (a *App) RefreshSubscription(ctx context.Context, id string) (store.Subscri
 		return *rec, err
 	}
 	return *rec, nil
+}
+
+// SetSubscriptionAutoUpdate toggles scheduled refresh for one subscription.
+func (a *App) SetSubscriptionAutoUpdate(id string, autoUpdate bool) (store.Subscription, error) {
+	rec, err := a.store.GetSubscription(id)
+	if err != nil {
+		return store.Subscription{}, err
+	}
+	if autoUpdate && rec.URL == "" {
+		return *rec, errors.New("只有 URL 订阅支持自动刷新")
+	}
+	rec.AutoUpdate = autoUpdate
+	if err := a.store.SaveSubscription(*rec); err != nil {
+		return *rec, err
+	}
+	return *rec, nil
+}
+
+const subscriptionAutoUpdateInterval = 6 * time.Hour
+
+// subscriptionRefreshLoop periodically refreshes due URL subscriptions.
+func (a *App) subscriptionRefreshLoop(ctx context.Context) {
+	// Check shortly after startup for subscriptions that became due while
+	// Vane was not running, then hourly.
+	first := time.NewTimer(time.Minute)
+	defer first.Stop()
+	select {
+	case <-ctx.Done():
+		return
+	case <-first.C:
+		a.refreshDueSubscriptions(ctx, time.Now(), subscriptionAutoUpdateInterval)
+	}
+	ticker := time.NewTicker(30 * time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			a.refreshDueSubscriptions(ctx, time.Now(), subscriptionAutoUpdateInterval)
+		}
+	}
+}
+
+// refreshDueSubscriptions refreshes URL subscriptions with AutoUpdate enabled
+// whose last successful update is older than minAge.
+func (a *App) refreshDueSubscriptions(ctx context.Context, now time.Time, minAge time.Duration) {
+	subs, err := a.store.ListSubscriptions()
+	if err != nil {
+		return
+	}
+	for _, s := range subs {
+		if s.URL == "" || !s.AutoUpdate {
+			continue
+		}
+		if now.Sub(s.UpdatedAt) < minAge {
+			continue
+		}
+		rctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+		rec, err := a.RefreshSubscription(rctx, s.ID)
+		cancel()
+		if err != nil {
+			a.logs.Warnf("[vane] 定时刷新订阅「%s」失败: %v", s.Name, err)
+			continue
+		}
+		a.logs.Infof("[vane] 定时刷新订阅「%s」成功，共 %d 个节点", rec.Name, len(rec.Nodes))
+	}
 }
 
 // DeleteSubscription removes a subscription and reloads config.

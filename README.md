@@ -139,7 +139,14 @@ CC=clang CGO_ENABLED=1 go test -race ./...
 CGO_ENABLED=0 go test ./...
 ```
 
-测试覆盖：配置生成（三层规则顺序 / 无 UDP 443 REJECT / TUN 排除 / Fake-IP 合并 / 直通 Listener / 区域分组）、5 类订阅解析与脏配置丢弃、三档热切与精准断连、JS 沙箱 50ms 熔断与危险调用拒绝、错峰竞速状态机（直连快胜 / 黑洞超时 30m / 拒绝与 TLS Alert 立即切换 7d / 状态机竞速）、学习缓存 TTL、订阅/守护/锁定 API 全链路与 WebSocket 推送、脏标记恢复。
+测试覆盖：配置生成（三层规则顺序 / 无 UDP 443 REJECT / TUN 排除 / Fake-IP 合并 / 直通 Listener / 区域分组）、5 类订阅解析与脏配置丢弃、三档热切与精准断连、JS 沙箱 50ms 熔断与危险调用拒绝、错峰竞速状态机（直连快胜 / 黑洞超时 30m / 拒绝与 TLS Alert 立即切换 7d / 状态机竞速）、DNS 防污染判定与 DoH 回退（本地 UDP DNS + httptest DoH）、学习缓存 TTL、定时订阅刷新与守护预设热更新、订阅/守护/锁定 API 全链路与 WebSocket 推送、脏标记恢复。
+
+Windows 系统代理真实注册表往返测试为显式开关（会短暂修改系统代理并始终恢复原值）：
+
+```powershell
+$env:VANE_TEST_SYSPROXY = "1"
+go test ./core/platform -run TestWindowsSystemProxyRoundTrip -v
+```
 
 ---
 
@@ -176,10 +183,12 @@ CGO_ENABLED=0 go test ./...
 | GET / PUT | `/api/settings` | 读取 / 部分更新设置 |
 | GET | `/api/processes?q=` | 运行中进程去重列表（gopsutil），含 `isGuarded` |
 | GET | `/api/guard` | 守护预设、自定义规则、合并后的过滤/排除摘要 |
+| PUT | `/api/guard/presets` | 热更新内置预设定义（原生 JSON 数组或 `{"presets":[...]}`，与 `tunnel_guard.json` 同 schema，持久化并重载） |
 | PUT | `/api/guard/presets/{id}` | 开关内置预设 `{enabled}` |
 | POST / DELETE | `/api/guard/custom`、`/api/guard/custom/{id}` | 添加（进程 + 可选域名/CIDR）/ 移除自定义守护 |
 | GET / POST | `/api/subscriptions` | 列出 / 添加订阅（`url` 或 `content`+`kind`） |
 | POST / DELETE | `/api/subscriptions/{id}/refresh`、`/api/subscriptions/{id}` | 刷新（重新拉取 URL）/ 删除 |
+| PUT | `/api/subscriptions/{id}/auto-update` | 开关 URL 订阅定时刷新 `{autoUpdate}`（后台每 6 小时检查一次到期项） |
 | GET | `/api/nodes` | 全部节点（名称、类型、服务器、来源订阅） |
 | POST | `/api/nodes/delay` | 测速 `{name}` |
 | PUT | `/api/node` | 切换当前节点 `{name}` |
@@ -198,11 +207,11 @@ CGO_ENABLED=0 go test ./...
 | :--- | :--- | :--- |
 | **AC-01** 隧道零打断 | 逻辑/配置已实现；TUN 实机验收待管理员环境 | 预设守护已合并 `PROCESS-NAME` / `fake-ip-filter` / `route-exclude-address`；`cloudflared` 连接在真实 mihomo 下连续切模式 `kept=1/closed=0` 且持续通信；真实 TUN + 外部 60 次探活需管理员权限与外部机器，按规格由验收方实机复核 |
 | **AC-02** 三档秒切 | 已通过（真实 mihomo v1.19.35 验证） | API 热切实测 `0.5~1.2ms`（要求 <100ms），内核 PID 不变、日志无重载/TUN 重建；普通连接（`powershell.exe`）被踢断，`cloudflared.exe` 守护连接保留并保持收发；单测覆盖 3 个策略组并发 PUT 与精准断连 |
-| **AC-03** 动态守护 | 已实现并验证配置热更新；真实出口 IP 需节点/提权环境 | `/api/processes` + 自定义守护写入持久化并热重载 `runtime.yaml`（真实 mihomo 重载后 PID 不变、`PROCESS-NAME,my-custom-tunnel.exe,DIRECT` 立即生效） |
+| **AC-03** 动态守护 | 已实现并验证配置热更新；真实出口 IP 需节点/提权环境 | `/api/processes` + 自定义守护写入持久化并热重载 `runtime.yaml`（真实 mihomo 重载后 PID 不变、`PROCESS-NAME,my-custom-tunnel.exe,DIRECT` 立即生效）；内置预设支持 `PUT /api/guard/presets` 热更新并持久化 |
 | **AC-04** 错峰竞速 | 状态机单测全绿；真实 mihomo 中继链路已验证 | 直连快胜 24h、黑洞 `t=stagger` 拉起代理 30m、TCP 拒绝/TLS Alert/TLS EOF 立即切代理 7d、并发竞速与落败连接关闭、锁定后写第 2 层并踢旧连接；服务端真实链路经 mihomo `vane-proxy-relay` 完成 SOCKS5 往返 |
 | **AC-05** JS 沙箱 | 全绿 | 死循环脚本约 50ms `vm.Interrupt` 熔断并降级 AUTO、连续 10 次不泄漏；`require`/`process`/`this.constructor.constructor` 等逃逸全部抛错降级；`ctx`/`utils` 只读；试运行 API 正常 |
 | **AC-06** 订阅与洁净 | 全绿 | 5 类格式（Clash YAML / Base64 / 分享链接 / sing-box JSON / WireGuard conf）解析测试通过；夹带脏 `dns`/`rules`/`UDP 443 REJECT` 的订阅被彻底丢弃；真实 mihomo 加载生成的 `runtime.yaml` 正常启动 |
-| **AC-07** 跨平台/内存/测试 | 单测 `go test -race ./...` 100% 通过 | Windows 桌面实机验证：关闭窗口后 `vane-desktop` 与 `mihomo` 存活、全部 `msedgewebview2` 子进程退出、API 仍可用；Linux 无头版与桌面版（`-tags purego`）交叉编译通过；托盘静置内存目标依赖环境，提供 `TrimWorkingSet` 在销毁 WebView 后回收工作集 |
+| **AC-07** 跨平台/内存/测试 | 单测 `go test -race ./...` 100% 通过 | Windows 桌面实机验证：关闭窗口后 `vane-desktop` 与 `mihomo` 存活、全部 `msedgewebview2` 子进程退出、API 仍可用，工作集回收到约 64MB（桌面 2MB + mihomo 62MB）；按需重建窗口验证通过（重新出现窗口句柄并启动新的 WebView2 宿主进程）；Windows 真实系统代理注册表 + WinInet 写入/恢复往返通过且原值完整还原；Linux 无头版与桌面版（`-tags purego`）交叉编译通过 |
 
 ---
 

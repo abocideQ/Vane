@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -111,12 +112,14 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("PUT /api/settings", s.handleUpdateSettings)
 	m.HandleFunc("GET /api/processes", s.handleProcesses)
 	m.HandleFunc("GET /api/guard", s.handleGetGuard)
+	m.HandleFunc("PUT /api/guard/presets", s.handleUpdateGuardPresets)
 	m.HandleFunc("PUT /api/guard/presets/{id}", s.handleSetGuardPreset)
 	m.HandleFunc("POST /api/guard/custom", s.handleAddCustomGuard)
 	m.HandleFunc("DELETE /api/guard/custom/{id}", s.handleRemoveCustomGuard)
 	m.HandleFunc("GET /api/subscriptions", s.handleListSubscriptions)
 	m.HandleFunc("POST /api/subscriptions", s.handleAddSubscription)
 	m.HandleFunc("POST /api/subscriptions/{id}/refresh", s.handleRefreshSubscription)
+	m.HandleFunc("PUT /api/subscriptions/{id}/auto-update", s.handleSetSubscriptionAutoUpdate)
 	m.HandleFunc("DELETE /api/subscriptions/{id}", s.handleDeleteSubscription)
 	m.HandleFunc("GET /api/nodes", s.handleListNodes)
 	m.HandleFunc("POST /api/nodes/delay", s.handleTestDelay)
@@ -259,6 +262,34 @@ func (s *Server) handleGetGuard(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.app.Guard())
 }
 
+func (s *Server) handleUpdateGuardPresets(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 2<<20)
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "read body: "+err.Error())
+		return
+	}
+	raw = bytes.TrimSpace(raw)
+	// Accept either a raw JSON array or {"presets":[...]}.
+	if len(raw) > 0 && raw[0] == '{' {
+		var wrapper struct {
+			Presets json.RawMessage `json:"presets"`
+		}
+		if err := json.Unmarshal(raw, &wrapper); err != nil || len(wrapper.Presets) == 0 {
+			writeErr(w, http.StatusBadRequest, "invalid preset payload")
+			return
+		}
+		raw = wrapper.Presets
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	if err := s.app.UpdateGuardPresets(ctx, raw); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, s.app.Guard())
+}
+
 func (s *Server) handleSetGuardPreset(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var req struct {
@@ -338,6 +369,21 @@ func (s *Server) handleRefreshSubscription(w http.ResponseWriter, r *http.Reques
 	rec, err := s.app.RefreshSubscription(ctx, r.PathValue("id"))
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, rec)
+}
+
+func (s *Server) handleSetSubscriptionAutoUpdate(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		AutoUpdate bool `json:"autoUpdate"`
+	}
+	if !decodeBody(w, r, &req) {
+		return
+	}
+	rec, err := s.app.SetSubscriptionAutoUpdate(r.PathValue("id"), req.AutoUpdate)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, rec)

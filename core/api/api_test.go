@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -417,6 +418,174 @@ func TestTakeoverSystemProxyAndDirtyRecovery(t *testing.T) {
 	if fp.restored == nil || fp.restored.Raw["ProxyEnable"] != "0" {
 		t.Errorf("Shutdown restored wrong state: %+v", fp.restored)
 	}
+}
+
+func TestSubscriptionAutoUpdateAndScheduler(t *testing.T) {
+	var mu sync.Mutex
+	hits := 0
+	current := "vless://11111111-1111-1111-1111-111111111111@a.example.com:443?security=tls&sni=a.example.com#Auto-1"
+	var uiHeader string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits++
+		body := current
+		ui := uiHeader
+		mu.Unlock()
+		if ui != "" {
+			w.Header().Set("Subscription-Userinfo", ui)
+		}
+		_, _ = w.Write([]byte(body))
+	}))
+	defer ts.Close()
+
+	app := newTestApp(t, newFakePlatform())
+	c := newAPIClient(t, app)
+	ctx := context.Background()
+
+	// Initial add with auto-update enabled.
+	sub, err := app.AddSubscription(ctx, SubscriptionRequest{Name: "auto-sub", URL: ts.URL, AutoUpdate: true})
+	if err != nil {
+		t.Fatalf("AddSubscription: %v", err)
+	}
+	if len(sub.Nodes) != 1 || sub.Nodes[0].Name() != "Auto-1" || !sub.AutoUpdate {
+		t.Fatalf("unexpected subscription: %+v", sub)
+	}
+
+	// Not due yet -> no fetch.
+	app.refreshDueSubscriptions(ctx, time.Now().Add(time.Hour), subscriptionAutoUpdateInterval)
+	mu.Lock()
+	h1 := hits
+	mu.Unlock()
+	if h1 != 1 {
+		t.Errorf("not due subscription should not be refreshed, hits=%d", h1)
+	}
+
+	// Disable auto-update via API; even after 24h it must not refresh.
+	var rec store.Subscription
+	c.mustOK("PUT", "/api/subscriptions/"+sub.ID+"/auto-update", map[string]any{"autoUpdate": false}, &rec)
+	if rec.AutoUpdate {
+		t.Errorf("autoUpdate should be false")
+	}
+	mu.Lock()
+	current = "vless://22222222-2222-2222-2222-222222222222@b.example.com:443?security=tls&sni=b.example.com#Auto-2"
+	uiHeader = "upload=10; download=20; total=1000; expire=1900000000"
+	mu.Unlock()
+	app.refreshDueSubscriptions(ctx, time.Now().Add(48*time.Hour), subscriptionAutoUpdateInterval)
+	mu.Lock()
+	h2 := hits
+	mu.Unlock()
+	if h2 != 1 {
+		t.Errorf("disabled auto-update should not refresh, hits=%d", h2)
+	}
+
+	// Re-enable and make it due -> fetch new content and userinfo.
+	c.mustOK("PUT", "/api/subscriptions/"+sub.ID+"/auto-update", map[string]any{"autoUpdate": true}, &rec)
+	if !rec.AutoUpdate {
+		t.Errorf("autoUpdate should be true")
+	}
+	app.refreshDueSubscriptions(ctx, time.Now().Add(48*time.Hour), subscriptionAutoUpdateInterval)
+	mu.Lock()
+	h3 := hits
+	mu.Unlock()
+	if h3 != 2 {
+		t.Fatalf("due subscription should refresh once, hits=%d", h3)
+	}
+	got, err := app.store.GetSubscription(sub.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Nodes) != 1 || got.Nodes[0].Name() != "Auto-2" {
+		t.Errorf("refreshed nodes wrong: %+v", got.Nodes)
+	}
+	if got.UserInfo == nil || got.UserInfo.Total != 1000 || got.UserInfo.Download != 20 {
+		t.Errorf("userinfo not refreshed: %+v", got.UserInfo)
+	}
+	// Runtime config must contain the refreshed node.
+	cfgBytes, err := os.ReadFile(app.runtimePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(cfgBytes), "Auto-2") || strings.Contains(string(cfgBytes), "Auto-1") {
+		t.Errorf("runtime.yaml not regenerated after scheduled refresh")
+	}
+
+	// Non-URL subscription cannot enable auto-update.
+	paste, err := app.AddSubscription(ctx, SubscriptionRequest{Name: "paste", Content: "trojan://pw@c.example.com:443#Paste-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.SetSubscriptionAutoUpdate(paste.ID, true); err == nil {
+		t.Errorf("expected error enabling auto-update on paste subscription")
+	}
+}
+
+func TestGuardPresetsHotUpdateAPI(t *testing.T) {
+	app := newTestApp(t, newFakePlatform())
+	c := newAPIClient(t, app)
+	winProc, linProc := "hot-x.exe", "hot-x"
+	if runtime.GOOS != "windows" {
+		winProc, linProc = "hot-x.exe", "hot-x"
+	}
+	presets := []map[string]any{
+		{
+			"id": "hot-x", "name": "Hot X", "category": "tunnel", "enabledByDefault": true,
+			"processes":           map[string]any{"windows": []string{winProc}, "linux": []string{linProc}},
+			"fakeIpBypassDomains": []string{"+.hotx.test"},
+			"excludeCIDRs":        []string{"198.51.100.0/24"},
+		},
+	}
+	// Raw array payload.
+	var gv GuardView
+	c.mustOK("PUT", "/api/guard/presets", presets, &gv)
+	if len(gv.Presets) != 1 || gv.Presets[0].ID != "hot-x" || !gv.Presets[0].Enabled {
+		t.Fatalf("presets not replaced: %+v", gv.Presets)
+	}
+	if !slices.Contains(gv.FakeIPFilter, "+.hotx.test") || !slices.Contains(gv.Processes, winProcOrLin(winProc, linProc)) {
+		t.Errorf("hot preset not merged: processes=%v filter=%v", gv.Processes, gv.FakeIPFilter)
+	}
+	cfgBytes, _ := os.ReadFile(app.runtimePath)
+	cfg := string(cfgBytes)
+	if !strings.Contains(cfg, "+.hotx.test") || !strings.Contains(cfg, "PROCESS-NAME,"+winProcOrLin(winProc, linProc)+",DIRECT") {
+		t.Errorf("runtime.yaml missing hot-updated preset rules")
+	}
+	if strings.Contains(cfg, "cloudflared") {
+		t.Errorf("old presets should be replaced after hot update")
+	}
+
+	// {"presets": [...]} wrapper payload.
+	wrapped := map[string]any{"presets": []map[string]any{
+		{
+			"id": "wrapped-y", "name": "Wrapped Y", "category": "mesh", "enabledByDefault": false,
+			"processes":           map[string]any{"windows": []string{"wy.exe"}, "linux": []string{"wy"}},
+			"fakeIpBypassDomains": []string{"+.wy.test"},
+			"excludeCIDRs":        []string{},
+		},
+	}}
+	c.mustOK("PUT", "/api/guard/presets", wrapped, &gv)
+	if len(gv.Presets) != 1 || gv.Presets[0].ID != "wrapped-y" || gv.Presets[0].Enabled {
+		t.Errorf("wrapped preset update failed: %+v", gv.Presets)
+	}
+	if slices.Contains(gv.FakeIPFilter, "+.wy.test") {
+		t.Errorf("disabled-by-default hot preset should not be in filter")
+	}
+
+	// Invalid payload rejected and previous presets kept.
+	code, _ := c.req("PUT", "/api/guard/presets", []map[string]any{{"id": ""}})
+	if code < 400 {
+		t.Errorf("invalid preset payload should be rejected, got %d", code)
+	}
+	var guardNow GuardView
+	c.mustOK("GET", "/api/guard", nil, &guardNow)
+	if len(guardNow.Presets) != 1 || guardNow.Presets[0].ID != "wrapped-y" {
+		t.Errorf("previous presets should survive rejected update: %+v", guardNow.Presets)
+	}
+}
+
+func winProcOrLin(winProc, linProc string) string {
+	if runtime.GOOS == "windows" {
+		return winProc
+	}
+	return linProc
 }
 
 func TestWebSocketBroadcast(t *testing.T) {

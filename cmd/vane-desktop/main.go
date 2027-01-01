@@ -104,6 +104,17 @@ func main() {
 	d.setupTray()
 	d.showWindow()
 
+	// Test hook: reopen the window after N ms (used to verify close->recreate
+	// on demand without simulating a tray click).
+	if v := os.Getenv("VANE_DESKTOP_REOPEN_MS"); v != "" {
+		if ms, err := strconv.Atoi(v); err == nil && ms > 0 {
+			go func() {
+				time.Sleep(time.Duration(ms) * time.Millisecond)
+				d.showWindow()
+			}()
+		}
+	}
+
 	// Graceful shutdown on Ctrl+C / SIGTERM (restores the system proxy via cleanup).
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)

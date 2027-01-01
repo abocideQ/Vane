@@ -119,6 +119,23 @@ export default function NodesView({
     }
   }
 
+  const toggleAutoUpdate = async (sub: Subscription) => {
+    if (busySub) return
+    setBusySub(sub.id)
+    try {
+      const rec = await api<Subscription>(`/api/subscriptions/${sub.id}/auto-update`, {
+        method: 'PUT',
+        body: { autoUpdate: !sub.autoUpdate },
+      })
+      setSubs((list) => list.map((s) => (s.id === rec.id ? rec : s)))
+      notify(`订阅「${rec.name}」自动刷新已${rec.autoUpdate ? '开启（每 6 小时）' : '关闭'}`, 'success')
+    } catch (e: any) {
+      notify(e?.message || '更新自动刷新设置失败', 'error')
+    } finally {
+      setBusySub(null)
+    }
+  }
+
   const removeSub = async (sub: Subscription) => {
     if (delSub) return
     if (!window.confirm(`确定删除订阅「${sub.name}」及其全部节点吗？`)) return
@@ -312,7 +329,19 @@ export default function NodesView({
                         {sub.url || `本地导入 · ${formatTime(sub.updatedAt)}`}
                       </div>
                     </div>
-                    <div className="flex shrink-0 gap-1.5">
+                    <div className="flex shrink-0 items-center gap-2">
+                      {sub.url && (
+                        <label className="flex cursor-pointer items-center gap-1 text-[10px] text-slate-500" title="每 6 小时自动刷新一次订阅">
+                          <input
+                            type="checkbox"
+                            checked={sub.autoUpdate}
+                            disabled={busySub === sub.id}
+                            onChange={() => toggleAutoUpdate(sub)}
+                            className="accent-sky-400"
+                          />
+                          自动刷新
+                        </label>
+                      )}
                       {sub.url && (
                         <button className="btn-ghost btn-sm" disabled={busySub === sub.id} onClick={() => refreshSub(sub)} title="刷新订阅">
                           {busySub === sub.id ? <Spinner className="h-3.5 w-3.5" /> : <Icon name="refresh" className="h-3.5 w-3.5" />}
