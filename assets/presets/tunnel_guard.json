@@ -1,0 +1,191 @@
+[
+  {
+    "id": "cloudflare-tunnel",
+    "name": "Cloudflare Tunnel",
+    "category": "tunnel",
+    "enabledByDefault": true,
+    "processes": {
+      "windows": ["cloudflared.exe"],
+      "linux": ["cloudflared"]
+    },
+    "fakeIpBypassDomains": [
+      "+.argotunnel.com",
+      "+.cfargotunnel.com",
+      "+.cloudflare.com"
+    ],
+    "excludeCIDRs": []
+  },
+  {
+    "id": "frp",
+    "name": "FRP (frpc / frps)",
+    "category": "tunnel",
+    "enabledByDefault": true,
+    "processes": {
+      "windows": ["frpc.exe", "frps.exe"],
+      "linux": ["frpc", "frps"]
+    },
+    "fakeIpBypassDomains": [],
+    "excludeCIDRs": []
+  },
+  {
+    "id": "ngrok",
+    "name": "ngrok",
+    "category": "tunnel",
+    "enabledByDefault": true,
+    "processes": {
+      "windows": ["ngrok.exe"],
+      "linux": ["ngrok"]
+    },
+    "fakeIpBypassDomains": [
+      "+.ngrok.com",
+      "+.ngrok.io",
+      "+.ngrok.app",
+      "+.ngrok-free.app"
+    ],
+    "excludeCIDRs": []
+  },
+  {
+    "id": "bore",
+    "name": "bore",
+    "category": "tunnel",
+    "enabledByDefault": true,
+    "processes": {
+      "windows": ["bore.exe"],
+      "linux": ["bore"]
+    },
+    "fakeIpBypassDomains": [],
+    "excludeCIDRs": []
+  },
+  {
+    "id": "rathole",
+    "name": "rathole",
+    "category": "tunnel",
+    "enabledByDefault": true,
+    "processes": {
+      "windows": ["rathole.exe"],
+      "linux": ["rathole"]
+    },
+    "fakeIpBypassDomains": [],
+    "excludeCIDRs": []
+  },
+  {
+    "id": "chisel",
+    "name": "chisel",
+    "category": "tunnel",
+    "enabledByDefault": true,
+    "processes": {
+      "windows": ["chisel.exe"],
+      "linux": ["chisel"]
+    },
+    "fakeIpBypassDomains": [],
+    "excludeCIDRs": []
+  },
+  {
+    "id": "tailscale",
+    "name": "Tailscale",
+    "category": "mesh",
+    "enabledByDefault": true,
+    "processes": {
+      "windows": ["tailscaled.exe", "tailscale-ipn.exe", "tailscale.exe"],
+      "linux": ["tailscaled", "tailscale"]
+    },
+    "fakeIpBypassDomains": [
+      "+.tailscale.com",
+      "+.tailscale.io"
+    ],
+    "excludeCIDRs": ["100.64.0.0/10"]
+  },
+  {
+    "id": "zerotier",
+    "name": "ZeroTier",
+    "category": "mesh",
+    "enabledByDefault": true,
+    "processes": {
+      "windows": ["zerotier-one_x64.exe", "zerotier-one.exe"],
+      "linux": ["zerotier-one"]
+    },
+    "fakeIpBypassDomains": [
+      "+.zerotier.com"
+    ],
+    "excludeCIDRs": ["100.64.0.0/10"]
+  },
+  {
+    "id": "wireguard",
+    "name": "WireGuard",
+    "category": "mesh",
+    "enabledByDefault": true,
+    "processes": {
+      "windows": ["wireguard.exe", "wireguard-go.exe"],
+      "linux": ["wg-quick", "wireguard-go", "wg"]
+    },
+    "fakeIpBypassDomains": [],
+    "excludeCIDRs": ["100.64.0.0/10"]
+  },
+  {
+    "id": "easytier",
+    "name": "EasyTier",
+    "category": "mesh",
+    "enabledByDefault": true,
+    "processes": {
+      "windows": ["easytier-core.exe", "easytier-gui.exe"],
+      "linux": ["easytier-core"]
+    },
+    "fakeIpBypassDomains": [
+      "+.easytier.cn",
+      "+.easytier.top"
+    ],
+    "excludeCIDRs": ["100.64.0.0/10"]
+  },
+  {
+    "id": "tinc",
+    "name": "tinc",
+    "category": "mesh",
+    "enabledByDefault": true,
+    "processes": {
+      "windows": ["tincd.exe"],
+      "linux": ["tincd"]
+    },
+    "fakeIpBypassDomains": [],
+    "excludeCIDRs": ["100.64.0.0/10"]
+  },
+  {
+    "id": "rustdesk",
+    "name": "RustDesk",
+    "category": "remote",
+    "enabledByDefault": true,
+    "processes": {
+      "windows": ["rustdesk.exe"],
+      "linux": ["rustdesk"]
+    },
+    "fakeIpBypassDomains": [
+      "+.rustdesk.com"
+    ],
+    "excludeCIDRs": []
+  },
+  {
+    "id": "syncthing",
+    "name": "Syncthing",
+    "category": "remote",
+    "enabledByDefault": true,
+    "processes": {
+      "windows": ["syncthing.exe"],
+      "linux": ["syncthing"]
+    },
+    "fakeIpBypassDomains": [
+      "+.syncthing.net"
+    ],
+    "excludeCIDRs": []
+  },
+  {
+    "id": "sshd",
+    "name": "OpenSSH Server (sshd)",
+    "category": "remote",
+    "enabledByDefault": true,
+    "processes": {
+      "windows": ["sshd.exe"],
+      "linux": ["sshd"]
+    },
+    "fakeIpBypassDomains": [],
+    "excludeCIDRs": []
+  }
+]

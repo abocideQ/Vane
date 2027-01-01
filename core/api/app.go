@@ -1,0 +1,1716 @@
+// Package api implements Vane's unified control layer: the App controller that
+// orchestrates mihomo, Smart Router, guards, subscriptions, script and
+// persistence, plus the local HTTP / WebSocket API shared by the desktop shell
+// and the headless daemon.
+package api
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"vane/core/guard"
+	"vane/core/mihomo"
+	"vane/core/mode"
+	"vane/core/platform"
+	"vane/core/router"
+	"vane/core/script"
+	"vane/core/store"
+	"vane/core/sub"
+)
+
+// Version is the Vane release version (overridable via -ldflags).
+var Version = "0.1.0"
+
+// Options configures NewApp.
+type Options struct {
+	DataDir    string
+	MihomoPath string
+	Platform   platform.Platform
+}
+
+// App is Vane's central controller.
+type App struct {
+	version string
+	dataDir string
+	opts    Options
+
+	runtimePath string
+	workDir     string
+	mihomoPath  string
+	secret      string
+
+	controllerPort   int
+	relayPort        int
+	smartPort        int
+	regionRelayPorts map[string]int
+	regionRelays     map[string]string
+
+	store    *store.Store
+	plat     platform.Platform
+	logs     *LogBuffer
+	events   *EventHub
+	guardMgr *guard.Manager
+	script   *script.Engine
+
+	mihomoMgr    *mihomo.Manager
+	mihomoClient *mihomo.Client
+	modeSw       *mode.Switcher
+	routerSrv    *router.Server
+
+	mu       sync.RWMutex
+	settings store.Settings
+	started  bool
+	ctx      context.Context
+	cancel   context.CancelFunc
+	wg       sync.WaitGroup
+
+	opMu     sync.Mutex // serializes takeover / settings / kernel reconfiguration
+	reloadMu sync.Mutex // serializes runtime.yaml regeneration + reload
+
+	trafficUp   atomic.Int64
+	trafficDown atomic.Int64
+}
+
+// NewApp initializes persistence, guard manager, script engine and the API
+// client, without starting mihomo or the Smart Router yet.
+func NewApp(opts Options) (*App, error) {
+	if strings.TrimSpace(opts.DataDir) == "" {
+		if env := strings.TrimSpace(os.Getenv("VANE_DATA_DIR")); env != "" {
+			opts.DataDir = env
+		} else if dir, err := os.UserConfigDir(); err == nil {
+			opts.DataDir = filepath.Join(dir, "Vane")
+		} else {
+			opts.DataDir = filepath.Join(".", "vane-data")
+		}
+	}
+	abs, err := filepath.Abs(opts.DataDir)
+	if err == nil {
+		opts.DataDir = abs
+	}
+	if err := os.MkdirAll(opts.DataDir, 0o755); err != nil {
+		return nil, fmt.Errorf("create data dir: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Join(opts.DataDir, "mihomo"), 0o755); err != nil {
+		return nil, fmt.Errorf("create mihomo work dir: %w", err)
+	}
+	st, err := store.Open(filepath.Join(opts.DataDir, "vane.db"))
+	if err != nil {
+		return nil, err
+	}
+	settings, err := st.GetSettings()
+	if err != nil {
+		_ = st.Close()
+		return nil, fmt.Errorf("load settings: %w", err)
+	}
+	gState, err := st.GetGuardState()
+	if err != nil {
+		_ = st.Close()
+		return nil, fmt.Errorf("load guard state: %w", err)
+	}
+	guardMgr, err := guard.NewManager(gState)
+	if err != nil {
+		_ = st.Close()
+		return nil, err
+	}
+	src, err := st.GetScript()
+	if err != nil {
+		_ = st.Close()
+		return nil, err
+	}
+	if strings.TrimSpace(src) == "" {
+		src = script.DefaultScript
+	}
+	eng := script.NewEngine(src)
+	pl := opts.Platform
+	if pl == nil {
+		pl = platform.New()
+	}
+
+	a := &App{
+		version: Version,
+		dataDir: opts.DataDir,
+		opts:    opts,
+		// runtime.yaml lives inside mihomo's home dir (-d workDir) so the
+		// controller's PUT /configs reload passes mihomo's SAFE_PATHS check.
+		runtimePath:      filepath.Join(opts.DataDir, "mihomo", "runtime.yaml"),
+		workDir:          filepath.Join(opts.DataDir, "mihomo"),
+		store:            st,
+		plat:             pl,
+		events:           NewEventHub(),
+		guardMgr:         guardMgr,
+		script:           eng,
+		settings:         settings,
+		regionRelayPorts: map[string]int{},
+		regionRelays:     map[string]string{},
+	}
+	a.logs = NewLogBuffer(1000, func(e LogEntry) { a.events.Publish("log", e) })
+	eng.SetWarnLogger(func(msg string) { a.logs.Warnf("[script] %s", msg) })
+
+	a.mihomoPath = a.resolveMihomoPath()
+	a.secret = randomHex(16)
+	cp, err := freeTCPPort()
+	if err != nil {
+		_ = st.Close()
+		return nil, err
+	}
+	rp, err := freeTCPPort()
+	if err != nil {
+		_ = st.Close()
+		return nil, err
+	}
+	a.controllerPort = cp
+	a.relayPort = rp
+	a.mihomoClient = mihomo.NewClient(fmt.Sprintf("127.0.0.1:%d", cp), a.secret)
+	a.modeSw = mode.NewSwitcher(a.mihomoClient,
+		func() map[string]bool { return a.guardMgr.Effective().GuardedProcesses },
+		guard.SelfProcessSet(),
+		parseModeOr(settings.Mode, mode.Smart))
+	a.modeSw.SetSmartFallbackProxy(settings.SmartFallbackProxy)
+	return a, nil
+}
+
+func parseModeOr(s string, fallback mode.Mode) mode.Mode {
+	if m, err := mode.Parse(s); err == nil {
+		return m
+	}
+	return fallback
+}
+
+func randomHex(nBytes int) string {
+	b := make([]byte, nBytes)
+	if _, err := rand.Read(b); err != nil {
+		return fmt.Sprintf("%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b)
+}
+
+func freeTCPPort() (int, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, err
+	}
+	defer ln.Close()
+	addr, ok := ln.Addr().(*net.TCPAddr)
+	if !ok {
+		return 0, errors.New("unexpected listener address")
+	}
+	return addr.Port, nil
+}
+
+func (a *App) resolveMihomoPath() string {
+	if env := strings.TrimSpace(os.Getenv("VANE_MIHOMO_PATH")); env != "" {
+		return env
+	}
+	if p := strings.TrimSpace(a.settings.MihomoPath); p != "" {
+		return p
+	}
+	if p := strings.TrimSpace(a.opts.MihomoPath); p != "" {
+		return p
+	}
+	name := "mihomo"
+	if runtime.GOOS == "windows" {
+		name = "mihomo.exe"
+	}
+	var candidates []string
+	if exe, err := os.Executable(); err == nil {
+		dir := filepath.Dir(exe)
+		candidates = append(candidates,
+			filepath.Join(dir, name),
+			filepath.Join(dir, "bin", name),
+			filepath.Join(dir, "mihomo", name),
+		)
+	}
+	if cwd, err := os.Getwd(); err == nil {
+		candidates = append(candidates,
+			filepath.Join(cwd, name),
+			filepath.Join(cwd, "bin", name),
+		)
+	}
+	candidates = append(candidates, filepath.Join(a.dataDir, "bin", name))
+	for _, c := range candidates {
+		if st, err := os.Stat(c); err == nil && !st.IsDir() {
+			return c
+		}
+	}
+	if p, err := exec.LookPath("mihomo"); err == nil {
+		return p
+	}
+	if len(candidates) > 0 {
+		return candidates[0]
+	}
+	return name
+}
+
+// Logs returns the application log buffer.
+func (a *App) Logs() *LogBuffer { return a.logs }
+
+// Events returns the event hub.
+func (a *App) Events() *EventHub { return a.events }
+
+// DataDir returns the data directory.
+func (a *App) DataDir() string { return a.dataDir }
+
+// Version returns the app version.
+func (a *App) Version() string { return a.version }
+
+// ---------------------------------------------------------------------------
+// Lifecycle
+// ---------------------------------------------------------------------------
+
+// Start recovers stale system proxy state, starts the Smart Router, generates
+// runtime.yaml, launches mihomo and applies the persisted mode/takeover.
+func (a *App) Start(ctx context.Context) error {
+	a.opMu.Lock()
+	defer a.opMu.Unlock()
+
+	a.mu.Lock()
+	if a.started {
+		a.mu.Unlock()
+		return nil
+	}
+	a.started = true
+	a.ctx, a.cancel = context.WithCancel(context.Background())
+	a.mu.Unlock()
+
+	// Recover from a previous crash / forced kill that left the system proxy on.
+	if df, err := a.store.GetDirtyFlag(); err == nil && df != nil {
+		if err := a.plat.RestoreSystemProxy(df.State); err != nil {
+			a.logs.Errorf("[vane] 恢复上次异常退出遗留的系统代理失败: %v", err)
+		} else {
+			_ = a.store.ClearDirtyFlag()
+			a.logs.Warnf("[vane] 检测到系统代理脏标记，已恢复为原始设置")
+		}
+	}
+
+	settings := a.settingsSnapshot()
+	direct := platform.NewDirectDialFunc(platform.DefaultRoutingMark())
+	relayAddr := fmt.Sprintf("127.0.0.1:%d", a.relayPort)
+	dohClient := router.NewDoHClient(relayAddr)
+	resolver := router.NewSmartResolver(direct, dohClient)
+
+	rs := router.NewServer(router.Config{
+		ListenAddr:   "127.0.0.1:0",
+		RelayAddr:    relayAddr,
+		RegionRelays: a.regionRelaysCopy(),
+		Stagger:      time.Duration(settings.StaggerMs) * time.Millisecond,
+		DirectDial:   direct,
+		Resolver:     resolver,
+		Cache:        a.store,
+		Overrides:    a.routeOverrides,
+		Script:       a.script,
+		Logf:         func(format string, args ...any) { a.logs.Infof(format, args...) },
+		OnLearning:   func(e router.Entry) { a.events.Publish("learning", e) },
+	})
+	if err := rs.Start(); err != nil {
+		return err
+	}
+	a.mu.Lock()
+	a.routerSrv = rs
+	a.smartPort = rs.Port()
+	a.mu.Unlock()
+	a.logs.Infof("[vane] Smart Router 监听 127.0.0.1:%d，中继端口 %d，控制器端口 %d", a.smartPort, a.relayPort, a.controllerPort)
+
+	// Generate clean runtime.yaml.
+	a.mu.Lock()
+	opts, err := a.snapshotConfigLocked()
+	a.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	data, err := mihomo.GenerateConfig(opts)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(a.runtimePath, data, 0o600); err != nil {
+		return fmt.Errorf("write runtime.yaml: %w", err)
+	}
+
+	// Copy bundled geo databases (release packages include geo/) into mihomo's
+	// home so first start is fast and works offline; otherwise mihomo downloads them.
+	a.seedGeoData()
+
+	// Start mihomo sidecar.
+	mgr := mihomo.NewManager(a.mihomoPath, a.workDir, a.runtimePath, fmt.Sprintf("127.0.0.1:%d", a.controllerPort), a.secret)
+	mgr.SetLogger(func(line string) { a.logs.Add("kernel", line) })
+	a.mu.Lock()
+	a.mihomoMgr = mgr
+	a.mu.Unlock()
+
+	// First run without bundled geo data may need to download GeoSite/GeoIP/MMDB.
+	kctx, cancel := context.WithTimeout(ctx, 75*time.Second)
+	startErr := mgr.Start(kctx)
+	cancel()
+	if startErr != nil {
+		a.logs.Errorf("[vane] mihomo 内核启动失败: %v（界面与 API 仍可使用，请检查内核路径: %s）", startErr, a.mihomoPath)
+	} else {
+		m := parseModeOr(settings.Mode, mode.Smart)
+		sctx, scancel := context.WithTimeout(ctx, 5*time.Second)
+		res, err := a.modeSw.Apply(sctx, m)
+		scancel()
+		if err != nil {
+			a.logs.Warnf("[vane] 启动时应用模式 %s 失败: %v", m, err)
+		} else {
+			a.logs.Infof("[vane] 已应用模式 %s (%.1fms)", m, res.ElapsedMs)
+		}
+	}
+
+	// Traffic watcher (reconnects automatically).
+	watchCtx := a.ctx
+	a.wg.Add(1)
+	go func() {
+		defer a.wg.Done()
+		a.mihomoClient.WatchTraffic(watchCtx, func(t mihomo.Traffic) {
+			a.trafficUp.Store(t.Up)
+			a.trafficDown.Store(t.Down)
+			a.events.Publish("traffic", map[string]int64{"up": t.Up, "down": t.Down})
+		})
+	}()
+
+	// Apply persisted takeover state.
+	switch settings.Takeover {
+	case store.TakeoverSystemProxy:
+		if !a.kernelRunning() {
+			a.logs.Errorf("[vane] 内核未运行，无法恢复系统代理接管")
+		} else if err := a.enableSystemProxy(settings.MixedPort); err != nil {
+			a.logs.Errorf("[vane] 启动时启用系统代理失败: %v", err)
+		}
+	case store.TakeoverTun:
+		if ok, detail := a.plat.CheckTunPrivilege(a.mihomoPath); !ok {
+			a.logs.Warnf("[vane] TUN 权限不足: %s", detail)
+		}
+	}
+	a.logs.Infof("[vane] Vane %s 已启动 (platform=%s, data=%s)", a.version, a.plat.Name(), a.dataDir)
+	return nil
+}
+
+// Shutdown restores the system proxy, stops mihomo and Smart Router, and
+// closes the store. It must be called on SIGINT/SIGTERM/tray exit.
+func (a *App) Shutdown(ctx context.Context) error {
+	a.opMu.Lock()
+	defer a.opMu.Unlock()
+
+	a.mu.Lock()
+	if !a.started {
+		a.mu.Unlock()
+		return nil
+	}
+	a.started = false
+	cancel := a.cancel
+	mgr := a.mihomoMgr
+	rs := a.routerSrv
+	a.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	// Always restore original system proxy state on exit.
+	if df, err := a.store.GetDirtyFlag(); err == nil && df != nil {
+		if err := a.plat.RestoreSystemProxy(df.State); err != nil {
+			a.logs.Errorf("[vane] 退出时恢复系统代理失败: %v", err)
+		} else {
+			_ = a.store.ClearDirtyFlag()
+			a.logs.Infof("[vane] 已恢复系统代理原始设置")
+		}
+	}
+	if mgr != nil {
+		_ = mgr.Stop()
+	}
+	if rs != nil {
+		_ = rs.Close()
+	}
+	// Wait briefly for the traffic watcher, but never hang shutdown.
+	done := make(chan struct{})
+	go func() { a.wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+	case <-ctx.Done():
+	}
+	if err := a.store.Close(); err != nil {
+		return err
+	}
+	a.logs.Infof("[vane] 已安全退出")
+	return nil
+}
+
+// seedGeoData copies geosite / geoip / mmdb databases bundled next to the
+// executable (exeDir/geo or exeDir) into mihomo's home directory if missing.
+func (a *App) seedGeoData() {
+	type target struct {
+		dest    string
+		sources []string
+	}
+	targets := []target{
+		{"GeoSite.dat", []string{"geosite.dat", "GeoSite.dat"}},
+		{"GeoIP.dat", []string{"geoip.dat", "GeoIP.dat"}},
+		{"Country.mmdb", []string{"country.mmdb", "Country.mmdb"}},
+	}
+	var dirs []string
+	if exe, err := os.Executable(); err == nil {
+		d := filepath.Dir(exe)
+		dirs = append(dirs, filepath.Join(d, "geo"), d)
+	}
+	if cwd, err := os.Getwd(); err == nil {
+		dirs = append(dirs, filepath.Join(cwd, "geo"), cwd)
+	}
+	dirs = append(dirs, filepath.Join(a.dataDir, "geo"), a.dataDir)
+	for _, t := range targets {
+		destPath := filepath.Join(a.workDir, t.dest)
+		if st, err := os.Stat(destPath); err == nil && st.Size() > 0 {
+			continue
+		}
+		for _, dir := range dirs {
+			copied := false
+			for _, src := range t.sources {
+				sp := filepath.Join(dir, src)
+				st, err := os.Stat(sp)
+				if err != nil || st.IsDir() || st.Size() == 0 {
+					continue
+				}
+				if err := copyFile(sp, destPath); err != nil {
+					a.logs.Warnf("[vane] 复制内置地理数据库 %s 失败: %v", sp, err)
+					continue
+				}
+				a.logs.Infof("[vane] 已载入内置地理数据库 %s -> %s", filepath.Base(sp), destPath)
+				copied = true
+				break
+			}
+			if copied {
+				break
+			}
+		}
+	}
+}
+
+func copyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	tmp := dst + ".tmp"
+	out, err := os.Create(tmp)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := out.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+func (a *App) settingsSnapshot() store.Settings {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.settings
+}
+
+func (a *App) regionRelaysCopy() map[string]string {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	out := make(map[string]string, len(a.regionRelays))
+	for k, v := range a.regionRelays {
+		out[k] = v
+	}
+	return out
+}
+
+func (a *App) routeOverrides() []store.Override {
+	list, err := a.store.ListOverrides()
+	if err != nil {
+		return nil
+	}
+	return list
+}
+
+func (a *App) aggregateProxies() []sub.Proxy {
+	subs, err := a.store.ListSubscriptions()
+	if err != nil {
+		return nil
+	}
+	var out []sub.Proxy
+	for _, s := range subs {
+		for _, n := range s.Nodes {
+			out = append(out, n.Clone())
+		}
+	}
+	return out
+}
+
+// snapshotConfigLocked builds ConfigOptions; caller must hold a.mu (write).
+func (a *App) snapshotConfigLocked() (mihomo.ConfigOptions, error) {
+	proxies := a.aggregateProxies()
+	auto := mihomo.DetectRegionGroups(proxies)
+	groups := mihomo.MergeRegionGroups(auto, a.settings.CustomRegionGroups)
+	regionPorts := map[string]int{}
+	relays := map[string]string{}
+	for name := range groups {
+		port, ok := a.regionRelayPorts[name]
+		if !ok || port <= 0 {
+			p, err := freeTCPPort()
+			if err != nil {
+				return mihomo.ConfigOptions{}, fmt.Errorf("allocate relay port for region %s: %w", name, err)
+			}
+			port = p
+			a.regionRelayPorts[name] = port
+		}
+		regionPorts[name] = port
+		relays[name] = fmt.Sprintf("127.0.0.1:%d", port)
+	}
+	a.regionRelays = relays
+	if a.routerSrv != nil {
+		a.routerSrv.SetRegionRelays(relays)
+	}
+	overrides, _ := a.store.ListOverrides()
+	locked := make([]mihomo.LockedRule, 0, len(overrides))
+	for _, o := range overrides {
+		locked = append(locked, mihomo.LockedRule{Host: o.Host, Target: o.Target, Type: o.Type})
+	}
+	geff := a.guardMgr.Effective()
+	bind := "127.0.0.1"
+	if a.settings.AllowLAN {
+		bind = "0.0.0.0"
+	}
+	return mihomo.ConfigOptions{
+		ControllerAddr:     "127.0.0.1",
+		ControllerPort:     a.controllerPort,
+		Secret:             a.secret,
+		MixedPort:          a.settings.MixedPort,
+		AllowLAN:           a.settings.AllowLAN,
+		BindAddress:        bind,
+		TunEnabled:         a.settings.Takeover == store.TakeoverTun,
+		LogLevel:           a.settings.LogLevel,
+		RoutingMark:        platform.DefaultRoutingMark(),
+		Proxies:            proxies,
+		SelectedNode:       a.settings.SelectedNode,
+		RegionGroups:       groups,
+		RegionRelayPorts:   regionPorts,
+		SmartRouterPort:    a.smartPort,
+		RelayPort:          a.relayPort,
+		GuardProcesses:     geff.Processes,
+		SelfProcesses:      guard.SelfProcessNames(),
+		FakeIPFilter:       geff.FakeIPFilter,
+		RouteExclude:       geff.RouteExcludeCIDRs,
+		LockedRules:        locked,
+		SmartFallbackProxy: a.settings.SmartFallbackProxy,
+		InitialMode:        a.settings.Mode,
+	}, nil
+}
+
+// reloadRuntime regenerates runtime.yaml and hot-reloads mihomo. It is used
+// for node / guard / override / port changes, never for three-way mode switching.
+func (a *App) reloadRuntime(ctx context.Context) error {
+	a.reloadMu.Lock()
+	defer a.reloadMu.Unlock()
+
+	a.mu.Lock()
+	if !a.started {
+		a.mu.Unlock()
+		return nil
+	}
+	opts, err := a.snapshotConfigLocked()
+	a.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if err := mihomo.ValidateConfigOptions(opts); err != nil {
+		return err
+	}
+	data, err := mihomo.GenerateConfig(opts)
+	if err != nil {
+		return err
+	}
+	tmp := a.runtimePath + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return fmt.Errorf("write runtime.yaml: %w", err)
+	}
+	if err := os.Rename(tmp, a.runtimePath); err != nil {
+		_ = os.Remove(tmp)
+		if werr := os.WriteFile(a.runtimePath, data, 0o600); werr != nil {
+			return fmt.Errorf("write runtime.yaml: %w", werr)
+		}
+	}
+
+	a.mu.RLock()
+	mgr := a.mihomoMgr
+	settings := a.settings
+	a.mu.RUnlock()
+	if mgr == nil {
+		return nil
+	}
+	rctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	if mgr.IsRunning() {
+		if err := mgr.Reload(rctx); err != nil {
+			a.logs.Warnf("[vane] mihomo 热重载失败(%v)，尝试重启内核", err)
+			if err2 := mgr.Restart(rctx); err2 != nil {
+				a.logs.Errorf("[vane] mihomo 重启失败: %v", err2)
+				return fmt.Errorf("reload kernel: %w", err2)
+			}
+		}
+		if _, err := a.modeSw.Apply(rctx, parseModeOr(settings.Mode, mode.Smart)); err != nil {
+			a.logs.Warnf("[vane] 重载后重新应用模式失败: %v", err)
+		}
+		return nil
+	}
+	// Kernel currently not running: try to start it with the fresh config.
+	if err := mgr.Start(rctx); err != nil {
+		a.logs.Warnf("[vane] 配置已更新，但 mihomo 内核未启动: %v", err)
+		return nil
+	}
+	if _, err := a.modeSw.Apply(rctx, parseModeOr(settings.Mode, mode.Smart)); err != nil {
+		a.logs.Warnf("[vane] 重新应用模式失败: %v", err)
+	}
+	return nil
+}
+
+func (a *App) kernelRunning() bool {
+	a.mu.RLock()
+	mgr := a.mihomoMgr
+	a.mu.RUnlock()
+	return mgr != nil && mgr.IsRunning()
+}
+
+func (a *App) kernelHealthy(ctx context.Context) bool {
+	a.mu.RLock()
+	mgr := a.mihomoMgr
+	a.mu.RUnlock()
+	if mgr == nil || !mgr.IsRunning() {
+		return false
+	}
+	hctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	return mgr.Client().Healthy(hctx)
+}
+
+// ---------------------------------------------------------------------------
+// Mode, node, takeover
+// ---------------------------------------------------------------------------
+
+// SetMode performs a three-way hot switch (no config reload, no kernel restart).
+func (a *App) SetMode(ctx context.Context, m mode.Mode) (mode.SwitchResult, error) {
+	res, err := a.modeSw.Apply(ctx, m)
+	if err != nil {
+		a.logs.Warnf("[vane] 模式切换 %s 失败: %v", m, err)
+		return res, err
+	}
+	a.mu.Lock()
+	a.settings.Mode = string(m)
+	st := a.settings
+	a.mu.Unlock()
+	if err := a.store.SaveSettings(st); err != nil {
+		a.logs.Warnf("[vane] 保存模式失败: %v", err)
+	}
+	a.logs.Infof("[vane] 模式切换为 %s (%.1fms, 踢断 %d, 保留 %d)", m, res.ElapsedMs, res.Closed, res.Kept)
+	a.events.Publish("mode", map[string]any{"mode": m, "result": res})
+	return res, nil
+}
+
+// SelectNode picks a node inside the Vane-Proxy group and remembers it.
+func (a *App) SelectNode(ctx context.Context, name string) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return errors.New("node name is required")
+	}
+	found := false
+	for _, p := range a.aggregateProxies() {
+		if p.Name() == name {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return fmt.Errorf("node %q not found", name)
+	}
+	if a.kernelRunning() {
+		if err := a.mihomoClient.SelectProxy(ctx, mihomo.GroupProxy, name); err != nil {
+			return fmt.Errorf("select node: %w", err)
+		}
+	}
+	a.mu.Lock()
+	a.settings.SelectedNode = name
+	st := a.settings
+	a.mu.Unlock()
+	_ = a.store.SaveSettings(st)
+	a.logs.Infof("[vane] 当前节点切换为 %s", name)
+	a.events.Publish("node", map[string]string{"name": name})
+	return nil
+}
+
+// SetTakeover switches between port_only / system_proxy / tun (mutually exclusive).
+func (a *App) SetTakeover(ctx context.Context, takeover string) error {
+	switch takeover {
+	case store.TakeoverPortOnly, store.TakeoverSystemProxy, store.TakeoverTun:
+	default:
+		return fmt.Errorf("invalid takeover mode %q", takeover)
+	}
+	a.opMu.Lock()
+	defer a.opMu.Unlock()
+
+	a.mu.RLock()
+	old := a.settings.Takeover
+	port := a.settings.MixedPort
+	a.mu.RUnlock()
+	if takeover == old {
+		return nil
+	}
+
+	rollback := func(reason error) error {
+		a.mu.Lock()
+		a.settings.Takeover = old
+		st := a.settings
+		a.mu.Unlock()
+		_ = a.store.SaveSettings(st)
+		_ = a.reloadRuntime(context.Background())
+		if old == store.TakeoverSystemProxy && a.kernelRunning() {
+			_ = a.enableSystemProxy(port)
+		}
+		return reason
+	}
+
+	if takeover == store.TakeoverTun {
+		if ok, detail := a.plat.CheckTunPrivilege(a.mihomoPath); !ok {
+			return errors.New(detail)
+		}
+	}
+	// Leaving system proxy always restores the original state first.
+	if old == store.TakeoverSystemProxy {
+		if err := a.disableSystemProxy(); err != nil {
+			return fmt.Errorf("恢复系统代理失败: %w", err)
+		}
+	}
+	if takeover == store.TakeoverSystemProxy && !a.kernelHealthy(ctx) {
+		if old == store.TakeoverSystemProxy {
+			_ = a.enableSystemProxy(port)
+		}
+		return errors.New("mihomo 内核未运行，无法开启系统代理")
+	}
+
+	a.mu.Lock()
+	a.settings.Takeover = takeover
+	st := a.settings
+	a.mu.Unlock()
+	if err := a.store.SaveSettings(st); err != nil {
+		return rollback(err)
+	}
+	if err := a.reloadRuntime(ctx); err != nil {
+		return rollback(err)
+	}
+	if takeover == store.TakeoverTun && !a.kernelHealthy(ctx) {
+		return rollback(errors.New("TUN 启用失败：mihomo 内核未运行或权限不足"))
+	}
+	if takeover == store.TakeoverSystemProxy {
+		if err := a.enableSystemProxy(port); err != nil {
+			return rollback(fmt.Errorf("设置系统代理失败: %w", err))
+		}
+	}
+	a.logs.Infof("[vane] 接管模式切换为 %s", takeover)
+	a.events.Publish("takeover", map[string]string{"takeover": takeover})
+	return nil
+}
+
+// enableSystemProxy captures the original proxy state as a dirty flag, then
+// points the system proxy at 127.0.0.1:<port>.
+func (a *App) enableSystemProxy(port int) error {
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	state, err := a.plat.GetSystemProxy()
+	if err != nil {
+		return fmt.Errorf("read system proxy: %w", err)
+	}
+	if err := a.store.SetDirtyFlag(store.DirtyFlag{State: state, Addr: addr}); err != nil {
+		return fmt.Errorf("save dirty flag: %w", err)
+	}
+	if err := a.plat.SetSystemProxy(addr); err != nil {
+		_ = a.store.ClearDirtyFlag()
+		return err
+	}
+	a.logs.Infof("[vane] 系统代理已指向 %s", addr)
+	return nil
+}
+
+// disableSystemProxy restores the original state recorded in the dirty flag.
+func (a *App) disableSystemProxy() error {
+	df, err := a.store.GetDirtyFlag()
+	if err != nil {
+		return err
+	}
+	if df == nil {
+		return nil
+	}
+	if err := a.plat.RestoreSystemProxy(df.State); err != nil {
+		return err
+	}
+	if err := a.store.ClearDirtyFlag(); err != nil {
+		return err
+	}
+	a.logs.Infof("[vane] 系统代理已恢复原始设置")
+	return nil
+}
+
+// RequestElevation asks the OS to relaunch Vane with elevated privileges.
+func (a *App) RequestElevation() error {
+	return a.plat.RequestElevation()
+}
+
+// GrantTun grants TUN capabilities to the mihomo binary (pkexec setcap on
+// Linux; returns an elevation hint on Windows).
+func (a *App) GrantTun(ctx context.Context) error {
+	a.mu.RLock()
+	bin := a.mihomoPath
+	a.mu.RUnlock()
+	if err := a.plat.GrantTunPrivilege(bin); err != nil {
+		return err
+	}
+	if ok, detail := a.plat.CheckTunPrivilege(bin); !ok {
+		return fmt.Errorf("授权后检查未通过: %s", detail)
+	}
+	a.logs.Infof("[vane] 已授予 mihomo TUN 能力: %s", bin)
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
+
+// SettingsPatch is a partial settings update; nil fields are unchanged.
+type SettingsPatch struct {
+	MixedPort          *int                 `json:"mixedPort"`
+	AllowLAN           *bool                `json:"allowLan"`
+	StaggerMs          *int                 `json:"staggerMs"`
+	SmartFallbackProxy *bool                `json:"smartFallbackProxy"`
+	LogLevel           *string              `json:"logLevel"`
+	CustomRegionGroups *map[string][]string `json:"customRegionGroups"`
+	AutoStart          *bool                `json:"autoStart"`
+	MihomoPath         *string              `json:"mihomoPath"`
+}
+
+// UpdateSettings applies a partial settings update and performs the required
+// hot actions (stagger update, mode fallback re-apply, runtime reload).
+func (a *App) UpdateSettings(ctx context.Context, patch SettingsPatch) (store.Settings, error) {
+	a.opMu.Lock()
+	defer a.opMu.Unlock()
+
+	a.mu.Lock()
+	old := a.settings
+	s := old
+	if patch.MixedPort != nil {
+		s.MixedPort = *patch.MixedPort
+	}
+	if patch.AllowLAN != nil {
+		s.AllowLAN = *patch.AllowLAN
+	}
+	if patch.StaggerMs != nil {
+		s.StaggerMs = *patch.StaggerMs
+	}
+	if patch.SmartFallbackProxy != nil {
+		s.SmartFallbackProxy = *patch.SmartFallbackProxy
+	}
+	if patch.LogLevel != nil {
+		s.LogLevel = *patch.LogLevel
+	}
+	if patch.CustomRegionGroups != nil {
+		s.CustomRegionGroups = *patch.CustomRegionGroups
+	}
+	if patch.AutoStart != nil {
+		s.AutoStart = *patch.AutoStart
+	}
+	if patch.MihomoPath != nil {
+		s.MihomoPath = strings.TrimSpace(*patch.MihomoPath)
+	}
+	s.Normalize()
+	if s.MixedPort != old.MixedPort && (s.MixedPort < 1 || s.MixedPort > 65535) {
+		a.mu.Unlock()
+		return old, errors.New("invalid port")
+	}
+	if s.MixedPort == a.controllerPort || s.MixedPort == a.relayPort || s.MixedPort == a.smartPort {
+		a.mu.Unlock()
+		return old, errors.New("port conflicts with Vane internal port")
+	}
+	a.settings = s
+	a.mu.Unlock()
+
+	if err := a.store.SaveSettings(s); err != nil {
+		a.mu.Lock()
+		a.settings = old
+		a.mu.Unlock()
+		return old, err
+	}
+
+	// Stagger threshold can be updated live.
+	if s.StaggerMs != old.StaggerMs || s.SmartFallbackProxy != old.SmartFallbackProxy {
+		a.mu.RLock()
+		rs := a.routerSrv
+		a.mu.RUnlock()
+		if rs != nil {
+			rs.SetStagger(time.Duration(s.StaggerMs) * time.Millisecond)
+		}
+		a.modeSw.SetSmartFallbackProxy(s.SmartFallbackProxy)
+		if s.SmartFallbackProxy != old.SmartFallbackProxy {
+			cur := a.modeSw.Current()
+			if cur == mode.Smart && a.kernelHealthy(ctx) {
+				if _, err := a.modeSw.Apply(ctx, mode.Smart); err != nil {
+					a.logs.Warnf("[vane] 应用智能模式兜底子开关失败: %v", err)
+				}
+			}
+		}
+	}
+
+	// Auto start.
+	if s.AutoStart != old.AutoStart {
+		exe, err := os.Executable()
+		if err != nil {
+			return s, err
+		}
+		if err := a.plat.SetAutoStart(s.AutoStart, exe); err != nil {
+			a.mu.Lock()
+			a.settings.AutoStart = old.AutoStart
+			bad := a.settings
+			a.mu.Unlock()
+			_ = a.store.SaveSettings(bad)
+			return bad, fmt.Errorf("设置开机自启失败: %w", err)
+		}
+		a.logs.Infof("[vane] 开机自启: %v", s.AutoStart)
+	}
+
+	// Kernel binary path change -> reconfigure kernel.
+	if s.MihomoPath != old.MihomoPath {
+		a.mu.Lock()
+		a.mihomoPath = a.resolveMihomoPathLocked()
+		a.mu.Unlock()
+		if err := a.restartKernel(ctx); err != nil {
+			a.logs.Warnf("[vane] 切换内核路径后重启失败: %v", err)
+			return s, err
+		}
+	}
+
+	needReload := s.MixedPort != old.MixedPort || s.AllowLAN != old.AllowLAN ||
+		s.LogLevel != old.LogLevel || !stringSlicesMapEqual(s.CustomRegionGroups, old.CustomRegionGroups)
+	if needReload {
+		if err := a.reloadRuntime(ctx); err != nil {
+			return s, err
+		}
+	}
+	a.events.Publish("settings", s)
+	return s, nil
+}
+
+func (a *App) resolveMihomoPathLocked() string {
+	if p := strings.TrimSpace(a.settings.MihomoPath); p != "" {
+		return p
+	}
+	return a.resolveMihomoPath()
+}
+
+func (a *App) restartKernel(ctx context.Context) error {
+	a.mu.RLock()
+	mgr := a.mihomoMgr
+	bin := a.mihomoPath
+	a.mu.RUnlock()
+	wasRunning := mgr != nil && mgr.IsRunning()
+	if mgr != nil {
+		_ = mgr.Stop()
+	}
+	newMgr := mihomo.NewManager(bin, a.workDir, a.runtimePath, fmt.Sprintf("127.0.0.1:%d", a.controllerPort), a.secret)
+	newMgr.SetLogger(func(line string) { a.logs.Add("kernel", line) })
+	a.mu.Lock()
+	a.mihomoMgr = newMgr
+	a.mu.Unlock()
+	if !wasRunning && !a.kernelDesired() {
+		return nil
+	}
+	rctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+	if err := newMgr.Start(rctx); err != nil {
+		return err
+	}
+	m := parseModeOr(a.settingsSnapshot().Mode, mode.Smart)
+	_, err := a.modeSw.Apply(rctx, m)
+	return err
+}
+
+func (a *App) kernelDesired() bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.started
+}
+
+func stringSlicesMapEqual(a, b map[string][]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, va := range a {
+		vb, ok := b[k]
+		if !ok || len(va) != len(vb) {
+			return false
+		}
+		for i := range va {
+			if va[i] != vb[i] {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// ---------------------------------------------------------------------------
+// Guard
+// ---------------------------------------------------------------------------
+
+// GuardPresetView is a preset with its enabled state.
+type GuardPresetView = guard.PresetWithState
+
+// GuardView is the /api/guard payload.
+type GuardView struct {
+	Presets      []guard.PresetWithState `json:"presets"`
+	Customs      []guard.CustomRule      `json:"customs"`
+	Processes    []string                `json:"processes"`
+	FakeIPFilter []string                `json:"fakeIpFilter"`
+	RouteExclude []string                `json:"routeExcludeCIDRs"`
+}
+
+// Guard returns presets, custom rules and the effective merge summary.
+func (a *App) Guard() GuardView {
+	eff := a.guardMgr.Effective()
+	return GuardView{
+		Presets:      a.guardMgr.Presets(),
+		Customs:      a.guardMgr.Customs(),
+		Processes:    eff.Processes,
+		FakeIPFilter: eff.FakeIPFilter,
+		RouteExclude: eff.RouteExcludeCIDRs,
+	}
+}
+
+func (a *App) SetGuardPreset(ctx context.Context, id string, enabled bool) error {
+	if err := a.guardMgr.SetPresetEnabled(id, enabled); err != nil {
+		return err
+	}
+	if err := a.store.SaveGuardState(a.guardMgr.Snapshot()); err != nil {
+		return err
+	}
+	a.logs.Infof("[vane] 守护预设 %s -> %v", id, enabled)
+	return a.reloadRuntime(ctx)
+}
+
+// AddCustomGuard adds a user-selected running process as a layer-1 guard rule.
+func (a *App) AddCustomGuard(ctx context.Context, processName, name string, domains, cidrs []string) (guard.CustomRule, error) {
+	rule, err := a.guardMgr.AddCustom(processName, name, domains, cidrs)
+	if err != nil {
+		return guard.CustomRule{}, err
+	}
+	if err := a.store.SaveGuardState(a.guardMgr.Snapshot()); err != nil {
+		return guard.CustomRule{}, err
+	}
+	a.logs.Infof("[vane] 添加自定义守护进程 %s", rule.ProcessName)
+	if err := a.reloadRuntime(ctx); err != nil {
+		return rule, err
+	}
+	return rule, nil
+}
+
+// RemoveCustomGuard removes a user guard rule.
+func (a *App) RemoveCustomGuard(ctx context.Context, id string) error {
+	if err := a.guardMgr.RemoveCustom(id); err != nil {
+		return err
+	}
+	if err := a.store.SaveGuardState(a.guardMgr.Snapshot()); err != nil {
+		return err
+	}
+	return a.reloadRuntime(ctx)
+}
+
+// Processes lists running processes deduplicated by name with IsGuarded marks.
+func (a *App) Processes(query string) ([]platform.ProcessInfo, error) {
+	list, err := platform.ListProcesses(a.guardMgr.Effective().GuardedProcesses)
+	if err != nil {
+		return nil, err
+	}
+	q := strings.ToLower(strings.TrimSpace(query))
+	if q == "" {
+		return list, nil
+	}
+	out := make([]platform.ProcessInfo, 0, len(list))
+	for _, p := range list {
+		if strings.Contains(strings.ToLower(p.Name), q) || strings.Contains(strings.ToLower(p.ExePath), q) {
+			out = append(out, p)
+		}
+	}
+	return out, nil
+}
+
+// ---------------------------------------------------------------------------
+// Subscriptions & nodes
+// ---------------------------------------------------------------------------
+
+// SubscriptionRequest is the /api/subscriptions POST body.
+type SubscriptionRequest struct {
+	Name       string `json:"name"`
+	URL        string `json:"url"`
+	Content    string `json:"content"`
+	Kind       string `json:"kind"`
+	AutoUpdate bool   `json:"autoUpdate"`
+}
+
+const maxSubscriptionBytes = 8 << 20
+
+func (a *App) existingNodeNames(exceptSubID string) map[string]bool {
+	set := map[string]bool{}
+	for _, r := range mihomo.ReservedProxyNames {
+		set[strings.ToLower(r)] = true
+	}
+	for _, code := range mihomo.RegionGroupCodes() {
+		set[strings.ToLower(code)] = true
+	}
+	subs, _ := a.store.ListSubscriptions()
+	for _, s := range subs {
+		if s.ID == exceptSubID {
+			continue
+		}
+		for _, n := range s.Nodes {
+			set[strings.ToLower(n.Name())] = true
+		}
+	}
+	return set
+}
+
+func fetchSubscription(ctx context.Context, url string) ([]byte, *sub.UserInfo, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	req.Header.Set("User-Agent", "Vane/"+Version+" (clash.meta)")
+	client := &http.Client{Timeout: 25 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, nil, fmt.Errorf("subscription server returned HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxSubscriptionBytes+1))
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(data) > maxSubscriptionBytes {
+		return nil, nil, errors.New("subscription payload too large")
+	}
+	ui := sub.ParseUserInfo(resp.Header.Get("Subscription-Userinfo"))
+	return data, ui, nil
+}
+
+// AddSubscription fetches/parses and stores a subscription, then reloads config.
+func (a *App) AddSubscription(ctx context.Context, req SubscriptionRequest) (store.Subscription, error) {
+	req.URL = strings.TrimSpace(req.URL)
+	name := strings.TrimSpace(req.Name)
+	var data []byte
+	var userInfo *sub.UserInfo
+	kind := strings.TrimSpace(req.Kind)
+	if req.URL != "" {
+		b, ui, err := fetchSubscription(ctx, req.URL)
+		if err != nil {
+			return store.Subscription{}, fmt.Errorf("拉取订阅失败: %w", err)
+		}
+		data, userInfo, kind = b, ui, "url"
+		if name == "" {
+			if u, err := parseURLHost(req.URL); err == nil {
+				name = u
+			} else {
+				name = "订阅"
+			}
+		}
+	} else {
+		if strings.TrimSpace(req.Content) == "" {
+			return store.Subscription{}, errors.New("订阅链接或内容不能为空")
+		}
+		data = []byte(req.Content)
+		if kind == "" {
+			kind = "paste"
+		}
+		if name == "" {
+			name = "本地订阅"
+		}
+	}
+	proxies, err := sub.Parse(data, name)
+	if err != nil {
+		return store.Subscription{}, fmt.Errorf("解析订阅失败: %w", err)
+	}
+	existing := a.existingNodeNames("")
+	nodes := sub.DedupeNames(proxies, existing)
+	if len(nodes) == 0 {
+		return store.Subscription{}, errors.New("订阅中没有可用节点")
+	}
+	rec := store.Subscription{
+		ID:         randomHex(8),
+		Name:       name,
+		URL:        req.URL,
+		Kind:       kind,
+		Nodes:      nodes,
+		UserInfo:   userInfo,
+		UpdatedAt:  time.Now(),
+		AutoUpdate: req.AutoUpdate,
+	}
+	if err := a.store.SaveSubscription(rec); err != nil {
+		return store.Subscription{}, err
+	}
+	a.logs.Infof("[vane] 添加订阅「%s」：%d 个节点", rec.Name, len(nodes))
+	if err := a.reloadRuntime(ctx); err != nil {
+		return rec, err
+	}
+	return rec, nil
+}
+
+func parseURLHost(raw string) (string, error) {
+	// lightweight host extraction without net/url import noise
+	s := raw
+	if i := strings.Index(s, "://"); i >= 0 {
+		s = s[i+3:]
+	}
+	if i := strings.IndexAny(s, "/?#"); i >= 0 {
+		s = s[:i]
+	}
+	if i := strings.LastIndex(s, "@"); i >= 0 {
+		s = s[i+1:]
+	}
+	if i := strings.LastIndex(s, ":"); i >= 0 {
+		s = s[:i]
+	}
+	if s == "" {
+		return "", errors.New("empty host")
+	}
+	return s, nil
+}
+
+// RefreshSubscription re-fetches a URL subscription and updates its nodes.
+func (a *App) RefreshSubscription(ctx context.Context, id string) (store.Subscription, error) {
+	rec, err := a.store.GetSubscription(id)
+	if err != nil {
+		return store.Subscription{}, err
+	}
+	if rec.URL == "" {
+		return *rec, errors.New("该订阅不是 URL 订阅，无法刷新")
+	}
+	data, ui, err := fetchSubscription(ctx, rec.URL)
+	if err != nil {
+		rec.LastError = err.Error()
+		_ = a.store.SaveSubscription(*rec)
+		return *rec, fmt.Errorf("刷新订阅失败: %w", err)
+	}
+	proxies, err := sub.Parse(data, rec.Name)
+	if err != nil {
+		rec.LastError = err.Error()
+		_ = a.store.SaveSubscription(*rec)
+		return *rec, fmt.Errorf("解析订阅失败: %w", err)
+	}
+	existing := a.existingNodeNames(rec.ID)
+	rec.Nodes = sub.DedupeNames(proxies, existing)
+	rec.UserInfo = ui
+	rec.UpdatedAt = time.Now()
+	rec.LastError = ""
+	if err := a.store.SaveSubscription(*rec); err != nil {
+		return *rec, err
+	}
+	if err := a.reloadRuntime(ctx); err != nil {
+		return *rec, err
+	}
+	return *rec, nil
+}
+
+// DeleteSubscription removes a subscription and reloads config.
+func (a *App) DeleteSubscription(ctx context.Context, id string) error {
+	rec, err := a.store.GetSubscription(id)
+	if err != nil {
+		return err
+	}
+	if err := a.store.DeleteSubscription(id); err != nil {
+		return err
+	}
+	a.logs.Infof("[vane] 删除订阅「%s」", rec.Name)
+	return a.reloadRuntime(ctx)
+}
+
+// Subscriptions lists all stored subscriptions.
+func (a *App) Subscriptions() ([]store.Subscription, error) {
+	return a.store.ListSubscriptions()
+}
+
+// NodeView is one flattened node for the UI.
+type NodeView struct {
+	Name             string `json:"name"`
+	Type             string `json:"type"`
+	Server           string `json:"server"`
+	Port             int    `json:"port"`
+	SubscriptionID   string `json:"subscriptionId"`
+	SubscriptionName string `json:"subscriptionName"`
+}
+
+// Nodes lists all nodes across subscriptions.
+func (a *App) Nodes() ([]NodeView, error) {
+	subs, err := a.store.ListSubscriptions()
+	if err != nil {
+		return nil, err
+	}
+	out := []NodeView{}
+	for _, s := range subs {
+		for _, n := range s.Nodes {
+			out = append(out, NodeView{
+				Name:             n.Name(),
+				Type:             n.Type(),
+				Server:           stringField(n, "server"),
+				Port:             intField(n, "port"),
+				SubscriptionID:   s.ID,
+				SubscriptionName: s.Name,
+			})
+		}
+	}
+	return out, nil
+}
+
+func stringField(p sub.Proxy, key string) string {
+	if v, ok := p[key].(string); ok {
+		return v
+	}
+	return ""
+}
+
+func intField(p sub.Proxy, key string) int {
+	switch v := p[key].(type) {
+	case int:
+		return v
+	case int64:
+		return int(v)
+	case float64:
+		return int(v)
+	}
+	return 0
+}
+
+// TestNodeDelay measures latency through mihomo for one node/group.
+func (a *App) TestNodeDelay(ctx context.Context, name string) (int, error) {
+	if strings.TrimSpace(name) == "" {
+		return 0, errors.New("node name is required")
+	}
+	if !a.kernelHealthy(ctx) {
+		return 0, errors.New("mihomo 内核未运行")
+	}
+	tctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	return a.mihomoClient.ProxyDelay(tctx, name, "https://www.gstatic.com/generate_204", 5000)
+}
+
+// ---------------------------------------------------------------------------
+// Overrides
+// ---------------------------------------------------------------------------
+
+func normalizeOverrideTarget(t string) (string, error) {
+	raw := strings.TrimSpace(t)
+	upper := strings.ToUpper(raw)
+	switch upper {
+	case "DIRECT", "PROXY", "REJECT":
+		return upper, nil
+	}
+	if strings.HasPrefix(upper, "PROXY:") {
+		group := strings.TrimSpace(raw[len("PROXY:"):])
+		if group == "" {
+			return "", errors.New("PROXY 目标缺少分组名")
+		}
+		group = strings.ToUpper(group)
+		for _, r := range group {
+			if !(r == '_' || r == '-' || r == '.' || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')) {
+				return "", fmt.Errorf("非法分组名 %q", group)
+			}
+		}
+		return "PROXY:" + group, nil
+	}
+	// Bare group code such as US / JP.
+	for _, r := range upper {
+		if !(r == '_' || r == '-' || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')) {
+			return "", fmt.Errorf("非法锁定目标 %q", t)
+		}
+	}
+	if upper == "" || len(upper) > 24 {
+		return "", errors.New("非法锁定目标")
+	}
+	return "PROXY:" + upper, nil
+}
+
+// AddOverride writes a permanent layer-2 override, reloads rules and kicks matching connections.
+func (a *App) AddOverride(ctx context.Context, host, target, typ string) (store.Override, error) {
+	host = strings.ToLower(strings.TrimSpace(strings.TrimSuffix(host, ".")))
+	if host == "" || strings.ContainsAny(host, " \t\r\n,") {
+		return store.Override{}, errors.New("invalid host")
+	}
+	nt, err := normalizeOverrideTarget(target)
+	if err != nil {
+		return store.Override{}, err
+	}
+	if typ != "" && typ != "domain" {
+		return store.Override{}, errors.New("invalid override type")
+	}
+	ov := store.Override{Host: host, Target: nt, Type: typ, CreatedAt: time.Now(), Source: "ui"}
+	if err := a.store.UpsertOverride(ov); err != nil {
+		return store.Override{}, err
+	}
+	_ = a.store.CacheDelete(host)
+	if err := a.reloadRuntime(ctx); err != nil {
+		return ov, err
+	}
+	a.disconnectHost(ctx, host)
+	a.logs.Infof("[vane] 永久锁定 %s -> %s", host, nt)
+	a.events.Publish("override", ov)
+	return ov, nil
+}
+
+// DeleteOverride removes a permanent override and reloads rules.
+func (a *App) DeleteOverride(ctx context.Context, host string) error {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if host == "" {
+		return errors.New("host is required")
+	}
+	if err := a.store.DeleteOverride(host); err != nil {
+		return err
+	}
+	if err := a.reloadRuntime(ctx); err != nil {
+		return err
+	}
+	a.disconnectHost(ctx, host)
+	return nil
+}
+
+// ListOverrides returns all permanent overrides.
+func (a *App) ListOverrides() ([]store.Override, error) {
+	return a.store.ListOverrides()
+}
+
+func (a *App) disconnectHost(ctx context.Context, host string) {
+	if !a.kernelHealthy(ctx) {
+		return
+	}
+	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	snap, err := a.mihomoClient.GetConnections(cctx)
+	if err != nil {
+		return
+	}
+	norm := strings.ToLower(strings.TrimSuffix(host, "."))
+	kicked := 0
+	for _, c := range snap.Connections {
+		h := strings.ToLower(strings.TrimSuffix(c.Metadata.Host, "."))
+		if h == "" {
+			h = strings.ToLower(c.Metadata.DestinationIP)
+		}
+		if h == norm || strings.HasSuffix(h, "."+norm) {
+			if err := a.mihomoClient.CloseConnection(cctx, c.ID); err == nil {
+				kicked++
+			}
+		}
+	}
+	if kicked > 0 {
+		a.logs.Infof("[vane] 已踢断 %s 的 %d 条旧连接", host, kicked)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Script
+// ---------------------------------------------------------------------------
+
+// SaveScript stores the source and swaps it into the live engine. Syntax errors
+// are reported but the source is still saved and will degrade to AUTO at runtime.
+func (a *App) SaveScript(src string) (compileErrMsg string, err error) {
+	if err := a.store.SetScript(src); err != nil {
+		return "", err
+	}
+	cerr := a.script.SetScript(src)
+	if cerr != nil {
+		compileErrMsg = cerr.Error()
+		a.logs.Warnf("[vane] 脚本已保存但存在语法错误（运行时将降级为 AUTO）: %v", cerr)
+	} else {
+		a.logs.Infof("[vane] 脚本已保存 (%d bytes)", len(src))
+	}
+	return compileErrMsg, nil
+}
+
+// Script returns the current script source.
+func (a *App) Script() string { return a.script.Script() }
+
+// TestScript evaluates src (or the saved script when src is nil) for one context.
+func (a *App) TestScript(src *string, input script.RouteContext) script.Result {
+	if src != nil {
+		return a.script.EvalSource(*src, input)
+	}
+	return a.script.Eval(input)
+}
+
+// Learning returns recent Smart Router learning entries.
+func (a *App) Learning(limit int) []router.Entry {
+	a.mu.RLock()
+	rs := a.routerSrv
+	a.mu.RUnlock()
+	if rs == nil {
+		return []router.Entry{}
+	}
+	return rs.Learning(limit)
+}
+
+// ---------------------------------------------------------------------------
+// Status
+// ---------------------------------------------------------------------------
+
+// Status is the /api/status payload.
+type Status struct {
+	Version      string            `json:"version"`
+	Platform     string            `json:"platform"`
+	Mode         string            `json:"mode"`
+	Takeover     string            `json:"takeover"`
+	Settings     store.Settings    `json:"settings"`
+	Kernel       mihomo.Status     `json:"kernel"`
+	SmartRouter  SmartRouterStatus `json:"smartRouter"`
+	Traffic      TrafficStatus     `json:"traffic"`
+	SelectedNode string            `json:"selectedNode"`
+	Guard        GuardStatus       `json:"guard"`
+	Tun          TunStatus         `json:"tun"`
+	SystemProxy  SystemProxyStatus `json:"systemProxy"`
+	AutoStart    bool              `json:"autoStart"`
+	RelayPort    int               `json:"relayPort"`
+	DataDir      string            `json:"dataDir"`
+}
+
+// SmartRouterStatus summarizes the local fallback gateway.
+type SmartRouterStatus struct {
+	Addr          string `json:"addr"`
+	Listening     bool   `json:"listening"`
+	LearningCount int    `json:"learningCount"`
+}
+
+// TrafficStatus is the latest traffic sample in bytes/sec.
+type TrafficStatus struct {
+	Up   int64 `json:"up"`
+	Down int64 `json:"down"`
+}
+
+// GuardStatus summarizes enabled guard entries.
+type GuardStatus struct {
+	EnabledPresets int      `json:"enabledPresets"`
+	TotalPresets   int      `json:"totalPresets"`
+	Customs        int      `json:"customs"`
+	Processes      []string `json:"processes"`
+}
+
+// TunStatus reports TUN privilege readiness.
+type TunStatus struct {
+	Ready   bool   `json:"ready"`
+	Detail  string `json:"detail"`
+	BinPath string `json:"binPath"`
+}
+
+// SystemProxyStatus reports system proxy takeover state.
+type SystemProxyStatus struct {
+	Enabled bool   `json:"enabled"`
+	Dirty   bool   `json:"dirty"`
+	Addr    string `json:"addr,omitempty"`
+}
+
+// Status collects the current runtime status snapshot.
+func (a *App) Status(ctx context.Context) Status {
+	s := a.settingsSnapshot()
+	st := Status{
+		Version:   a.version,
+		Platform:  a.plat.Name(),
+		Mode:      string(a.modeSw.Current()),
+		Takeover:  s.Takeover,
+		Settings:  s,
+		Traffic:   TrafficStatus{Up: a.trafficUp.Load(), Down: a.trafficDown.Load()},
+		AutoStart: a.plat.IsAutoStart(selfExePath()),
+		RelayPort: a.relayPort,
+		DataDir:   a.dataDir,
+	}
+
+	a.mu.RLock()
+	mgr := a.mihomoMgr
+	rs := a.routerSrv
+	path := a.mihomoPath
+	a.mu.RUnlock()
+	if mgr != nil {
+		st.Kernel = mgr.Status(ctx)
+	} else {
+		st.Kernel = mihomo.Status{BinPath: path}
+	}
+	if rs != nil {
+		st.SmartRouter = SmartRouterStatus{Addr: rs.Addr(), Listening: rs.Addr() != "", LearningCount: len(rs.Learning(0))}
+	}
+	st.SelectedNode = s.SelectedNode
+	if a.kernelHealthy(ctx) {
+		gctx, cancel := context.WithTimeout(ctx, 800*time.Millisecond)
+		if info, err := a.mihomoClient.GetProxy(gctx, mihomo.GroupProxy); err == nil && info.Now != "" {
+			st.SelectedNode = info.Now
+		}
+		cancel()
+	}
+
+	presets := a.guardMgr.Presets()
+	enabled := 0
+	for _, p := range presets {
+		if p.Enabled {
+			enabled++
+		}
+	}
+	eff := a.guardMgr.Effective()
+	st.Guard = GuardStatus{
+		EnabledPresets: enabled,
+		TotalPresets:   len(presets),
+		Customs:        len(a.guardMgr.Customs()),
+		Processes:      eff.Processes,
+	}
+	ok, detail := a.plat.CheckTunPrivilege(path)
+	st.Tun = TunStatus{Ready: ok, Detail: detail, BinPath: path}
+	df, _ := a.store.GetDirtyFlag()
+	st.SystemProxy = SystemProxyStatus{Enabled: s.Takeover == store.TakeoverSystemProxy, Dirty: df != nil}
+	if df != nil {
+		st.SystemProxy.Addr = df.Addr
+	}
+	return st
+}
+
+func selfExePath() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	return exe
+}
+
+// SortedKeys returns map keys sorted (helper for deterministic responses/tests).
+func SortedKeys[V any](m map[string]V) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
