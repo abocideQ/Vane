@@ -260,7 +260,53 @@ export default function SmartView({
               hint="在智能模式下，未命中国内 / 海外规则且不在永久锁定表中的域名会进入 Smart Router，并实时显示在这里。"
             />
           ) : (
-            <div className="max-h-[520px] overflow-auto rounded-xl border border-white/[0.06] bg-ink-950/35">
+            <>
+            {/* Mobile: card list so the lock actions are always visible */}
+            <div className="space-y-2.5 md:hidden">
+              {learning.map((e) => (
+                <div key={`${e.id}-${e.time}`} className="rounded-xl border border-white/[0.06] bg-ink-950/40 p-3.5">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="truncate font-mono text-xs font-medium text-slate-100" title={e.host}>
+                        {e.host}
+                        {e.port ? `:${e.port}` : ''}
+                      </div>
+                      <div className="mt-0.5 font-mono text-[10px] text-slate-600">
+                        {formatClock(e.time)} · {e.elapsedMs.toFixed(0)} ms
+                        {e.cacheTtlSec > 0 ? ` · 缓存 ${formatTTL(e.cacheTtlSec)}` : ''}
+                      </div>
+                    </div>
+                    <Badge tone={DECISION_TONE[e.decision] || 'slate'}>{DECISION_LABEL[e.decision] || e.decision}</Badge>
+                  </div>
+                  <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                    <Badge tone="violet">{SOURCE_LABEL[e.source] || e.source}</Badge>
+                    {e.group ? <Badge tone="sky">{e.group}</Badge> : null}
+                  </div>
+                  <div className="mt-1.5 text-[11px] leading-relaxed text-slate-500" title={e.reason}>
+                    {friendlyReason(e)}
+                  </div>
+                  <div className="mt-3 flex gap-2">
+                    <button
+                      className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg border border-emerald-400/20 bg-emerald-400/[0.07] px-2 py-1.5 text-[11px] font-medium text-emerald-200 disabled:opacity-50"
+                      disabled={!!lockBusy}
+                      onClick={() => lock(e.host, 'DIRECT')}
+                    >
+                      {lockBusy === `${e.host}:DIRECT` ? <Spinner className="h-3 w-3" /> : <Icon name="lock" className="h-3 w-3" />}
+                      锁定直连
+                    </button>
+                    <button
+                      className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg border border-sky-400/20 bg-sky-400/[0.07] px-2 py-1.5 text-[11px] font-medium text-sky-200 disabled:opacity-50"
+                      disabled={!!lockBusy}
+                      onClick={() => lock(e.host, 'PROXY')}
+                    >
+                      {lockBusy === `${e.host}:PROXY` ? <Spinner className="h-3 w-3" /> : <Icon name="lock" className="h-3 w-3" />}
+                      锁定代理
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+            <div className="hidden max-h-[520px] overflow-auto rounded-xl border border-white/[0.06] bg-ink-950/35 md:block">
               <table className="w-full min-w-[620px] table-fixed">
                 <colgroup>
                   <col className="w-[21%]" />
@@ -337,6 +383,7 @@ export default function SmartView({
                 </tbody>
               </table>
             </div>
+            </>
           )}
         </Card>
 

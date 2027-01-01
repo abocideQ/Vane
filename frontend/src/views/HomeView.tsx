@@ -96,7 +96,11 @@ export default function HomeView({
     setBusyMode(mode)
     try {
       const res = await api<SwitchResult>('/api/mode', { method: 'PUT', body: { mode } })
-      notify(`已切换为${MODE_LABEL[mode]} · ${res.elapsedMs.toFixed(0)}ms · 清理 ${res.closed} 条旧连接，保留 ${res.kept} 条守护连接`, 'success')
+      const connPart =
+        res.closed || res.kept
+          ? ` · 清理 ${res.closed} 条旧连接${res.kept ? `，保留 ${res.kept} 条守护连接` : ''}`
+          : ''
+      notify(`已切换为${MODE_LABEL[mode]} · ${res.elapsedMs.toFixed(0)}ms${connPart}`, 'success')
       await refresh()
     } catch (e: any) {
       notify(e?.message || '模式切换失败', 'error')
