@@ -1925,7 +1925,9 @@ func (a *App) CheckUpdate(ctx context.Context, force bool) (update.Info, error) 
 
 	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	info, err := a.updateChecker.Check(cctx)
+	checker := *a.updateChecker
+	checker.ProxyURLs = a.updateProxyURLs()
+	info, err := checker.Check(cctx)
 	if err != nil {
 		if force {
 			a.logs.Warnf("[vane] 检查更新失败: %v", err)
@@ -1963,7 +1965,7 @@ func (a *App) DownloadUpdate(ctx context.Context, assetName string) (string, err
 		return "", fmt.Errorf("更新包 %q 不存在于当前发布中", assetName)
 	}
 	destDir := filepath.Join(a.dataDir, "updates")
-	path, err := update.DownloadAsset(ctx, *chosen, destDir)
+	path, err := update.DownloadAssetVia(ctx, *chosen, destDir, a.updateProxyURLs())
 	if err != nil {
 		a.logs.Warnf("[vane] 下载更新包 %s 失败: %v", assetName, err)
 		return "", err

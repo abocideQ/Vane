@@ -9,7 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -53,9 +55,12 @@ type Checker struct {
 	CurrentVersion string
 	APIBase        string
 	Client         *http.Client
-	GOOS           string
-	GOARCH         string
-	Now            func() time.Time
+	// ProxyURLs are tried in order after the direct attempt fails (for example
+	// Vane's own local mixed-port proxy when direct GitHub access is blocked).
+	ProxyURLs []string
+	GOOS      string
+	GOARCH    string
+	Now       func() time.Time
 }
 
 // NewChecker creates a Checker for the default public repository. The repo and
@@ -117,30 +122,50 @@ func (c *Checker) Check(ctx context.Context) (Info, error) {
 		now = c.Now
 	}
 	url := fmt.Sprintf("%s/repos/%s/releases/latest", base, repo)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return Info{}, err
-	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-	req.Header.Set("User-Agent", "Vane/"+strings.TrimSpace(c.CurrentVersion))
-	resp, err := client.Do(req)
-	if err != nil {
-		return Info{}, fmt.Errorf("无法连接更新服务: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNotFound {
-		return Info{}, errors.New("未找到公开的发布仓库或尚无 Release")
-	}
-	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
-		return Info{}, errors.New("更新服务访问受限或超出频率限制，请稍后重试")
-	}
-	if resp.StatusCode != http.StatusOK {
-		return Info{}, fmt.Errorf("更新服务返回 HTTP %d", resp.StatusCode)
+	clients := []*http.Client{client}
+	for _, proxyRaw := range c.ProxyURLs {
+		if proxyClient, err := newProxyClient(proxyRaw, 15*time.Second); err == nil {
+			clients = append(clients, proxyClient)
+		}
 	}
 	var rel githubRelease
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&rel); err != nil {
-		return Info{}, fmt.Errorf("解析发布信息失败: %w", err)
+	var firstErr, lastErr error
+	ok := false
+	for _, cl := range clients {
+		if ctx.Err() != nil {
+			break
+		}
+		attemptTimeout := 9 * time.Second
+		if len(clients) == 1 {
+			attemptTimeout = 15 * time.Second
+		}
+		attemptCtx, cancel := context.WithTimeout(ctx, attemptTimeout)
+		r, err, retryable := c.fetchRelease(attemptCtx, cl, url)
+		cancel()
+		if err == nil {
+			rel = r
+			ok = true
+			break
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+		lastErr = err
+		if !retryable {
+			return Info{}, err
+		}
+	}
+	if !ok {
+		if lastErr == nil {
+			lastErr = ctx.Err()
+		}
+		if lastErr == nil {
+			lastErr = errors.New("无法连接更新服务")
+		}
+		if len(clients) > 1 && firstErr != nil && lastErr != nil && firstErr.Error() != lastErr.Error() {
+			return Info{}, fmt.Errorf("%v；本地代理重试失败: %v", firstErr, lastErr)
+		}
+		return Info{}, lastErr
 	}
 	tag := strings.TrimSpace(rel.TagName)
 	if tag == "" {
@@ -180,6 +205,62 @@ func (c *Checker) Check(ctx context.Context) (Info, error) {
 		Checked:          true,
 	}
 	return info, nil
+}
+
+func (c *Checker) fetchRelease(ctx context.Context, client *http.Client, url string) (githubRelease, error, bool) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return githubRelease{}, err, false
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	req.Header.Set("User-Agent", "Vane/"+strings.TrimSpace(c.CurrentVersion))
+	resp, err := client.Do(req)
+	if err != nil {
+		return githubRelease{}, fmt.Errorf("无法连接更新服务: %w", err), true
+	}
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusNotFound:
+		return githubRelease{}, errors.New("未找到公开的发布仓库或尚无 Release"), false
+	case http.StatusForbidden, http.StatusTooManyRequests:
+		return githubRelease{}, errors.New("更新服务访问受限或超出频率限制，请稍后重试"), true
+	default:
+		return githubRelease{}, fmt.Errorf("更新服务返回 HTTP %d", resp.StatusCode), resp.StatusCode >= 500
+	}
+	var rel githubRelease
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&rel); err != nil {
+		return githubRelease{}, fmt.Errorf("解析发布信息失败: %w", err), true
+	}
+	return rel, nil, false
+}
+
+func newProxyClient(raw string, timeout time.Duration) (*http.Client, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, errors.New("empty proxy URL")
+	}
+	if !strings.Contains(raw, "://") {
+		raw = "http://" + raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return nil, fmt.Errorf("invalid proxy URL %q", raw)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return nil, fmt.Errorf("unsupported proxy scheme %q", u.Scheme)
+	}
+	tr := &http.Transport{
+		Proxy:                 http.ProxyURL(u),
+		DialContext:           (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		TLSHandshakeTimeout:   5 * time.Second,
+		ResponseHeaderTimeout: 10 * time.Second,
+		IdleConnTimeout:       30 * time.Second,
+	}
+	return &http.Client{Transport: tr, Timeout: timeout}, nil
 }
 
 // CompareVersions compares two version strings (leading "v" allowed, build
@@ -370,6 +451,12 @@ func RecommendAsset(assets []Asset, goos, goarch string) string {
 // known and returns the local file path. Already downloaded intact files are
 // reused.
 func DownloadAsset(ctx context.Context, asset Asset, destDir string) (string, error) {
+	return DownloadAssetVia(ctx, asset, destDir, nil)
+}
+
+// DownloadAssetVia downloads a release asset, trying a direct connection first
+// and then each proxy URL in order.
+func DownloadAssetVia(ctx context.Context, asset Asset, destDir string, proxyURLs []string) (string, error) {
 	name := strings.TrimSpace(asset.Name)
 	if name == "" || name != filepath.Base(name) || strings.ContainsAny(name, `/\`) || name == "." || name == ".." {
 		return "", errors.New("无效的更新文件名")
@@ -388,50 +475,83 @@ func DownloadAsset(ctx context.Context, asset Asset, destDir string) (string, er
 	if st, err := os.Stat(dest); err == nil && st.Mode().IsRegular() && (asset.Size <= 0 || st.Size() == asset.Size) {
 		return dest, nil
 	}
+	clients := []*http.Client{{Timeout: 15 * time.Minute}}
+	for _, proxyRaw := range proxyURLs {
+		if cl, err := newProxyClient(proxyRaw, 15*time.Minute); err == nil {
+			clients = append(clients, cl)
+		}
+	}
+	var firstErr, lastErr error
+	for _, cl := range clients {
+		if ctx.Err() != nil {
+			break
+		}
+		err := downloadAssetOnce(ctx, cl, asset, dest)
+		if err == nil {
+			return dest, nil
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+		lastErr = err
+	}
+	if lastErr == nil {
+		lastErr = ctx.Err()
+	}
+	if lastErr == nil {
+		lastErr = errors.New("下载更新失败")
+	}
+	if len(clients) > 1 && firstErr != nil && lastErr != nil && firstErr.Error() != lastErr.Error() {
+		return "", fmt.Errorf("%v；本地代理重试失败: %v", firstErr, lastErr)
+	}
+	return "", lastErr
+}
+
+func downloadAssetOnce(ctx context.Context, client *http.Client, asset Asset, dest string) error {
+	rawURL := strings.TrimSpace(asset.DownloadURL)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return "", err
+		return err
 	}
 	req.Header.Set("User-Agent", "Vane-Update-Downloader")
-	client := &http.Client{Timeout: 15 * time.Minute}
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("下载更新失败: %w", err)
+		return fmt.Errorf("下载更新失败: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("下载更新失败: HTTP %d", resp.StatusCode)
+		return fmt.Errorf("下载更新失败: HTTP %d", resp.StatusCode)
 	}
 	tmp := dest + ".download"
 	out, err := os.Create(tmp)
 	if err != nil {
-		return "", err
+		return err
 	}
 	written, copyErr := io.Copy(out, io.LimitReader(resp.Body, (1<<30)+1))
 	closeErr := out.Close()
 	if copyErr != nil {
 		_ = os.Remove(tmp)
-		return "", fmt.Errorf("下载更新中断: %w", copyErr)
+		return fmt.Errorf("下载更新中断: %w", copyErr)
 	}
 	if closeErr != nil {
 		_ = os.Remove(tmp)
-		return "", closeErr
+		return closeErr
 	}
 	if written > 1<<30 {
 		_ = os.Remove(tmp)
-		return "", errors.New("更新包超过 1GB，已中止")
+		return errors.New("更新包超过 1GB，已中止")
 	}
 	if asset.Size > 0 && written != asset.Size {
 		_ = os.Remove(tmp)
-		return "", fmt.Errorf("更新包大小不匹配（期望 %d，实际 %d）", asset.Size, written)
+		return fmt.Errorf("更新包大小不匹配（期望 %d，实际 %d）", asset.Size, written)
 	}
 	if written == 0 {
 		_ = os.Remove(tmp)
-		return "", errors.New("下载的更新包为空")
+		return errors.New("下载的更新包为空")
 	}
 	if err := os.Rename(tmp, dest); err != nil {
 		_ = os.Remove(tmp)
-		return "", err
+		return err
 	}
-	return dest, nil
+	return nil
 }

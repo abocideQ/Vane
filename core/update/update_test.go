@@ -154,6 +154,57 @@ func TestCheckerErrors(t *testing.T) {
 	}
 }
 
+func TestCheckerFallsBackToProxy(t *testing.T) {
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/acme/Vane/releases/latest" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"tag_name": "v0.3.0",
+			"name":     "Vane v0.3.0",
+			"assets":   []any{},
+		})
+	}))
+	defer proxy.Close()
+
+	c := &Checker{
+		Repo: "acme/Vane", CurrentVersion: "0.2.1",
+		APIBase:   "http://127.0.0.1:1",
+		Client:    &http.Client{Timeout: 2 * time.Second},
+		ProxyURLs: []string{proxy.URL},
+	}
+	info, err := c.Check(context.Background())
+	if err != nil {
+		t.Fatalf("Check via proxy: %v", err)
+	}
+	if !info.HasUpdate || info.LatestVersion != "v0.3.0" {
+		t.Fatalf("unexpected info: %+v", info)
+	}
+}
+
+func TestDownloadAssetFallsBackToProxy(t *testing.T) {
+	payload := []byte("proxied-update-payload")
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/file.zip" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write(payload)
+	}))
+	defer proxy.Close()
+
+	asset := Asset{Name: "vane-proxy-test.zip", Size: int64(len(payload)), DownloadURL: "http://127.0.0.1:1/file.zip"}
+	path, err := DownloadAssetVia(context.Background(), asset, t.TempDir(), []string{proxy.URL})
+	if err != nil {
+		t.Fatalf("DownloadAssetVia: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || string(data) != string(payload) {
+		t.Fatalf("downloaded content mismatch: err=%v data=%q", err, data)
+	}
+}
+
 func TestDownloadAsset(t *testing.T) {
 	payload := []byte(strings.Repeat("VANE-UPDATE-DATA-", 2048))
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
