@@ -21,16 +21,19 @@ function readFileAsDataURL(file: File): Promise<string> {
 
 export default function NodesView({
   status,
+  online,
   notify,
   refresh,
 }: {
   status: Status
+  online: boolean
   notify: Notify
   refresh: () => Promise<void>
 }) {
   const [subs, setSubs] = useState<Subscription[]>([])
   const [nodes, setNodes] = useState<NodeInfo[]>([])
   const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState('')
   const [addOpen, setAddOpen] = useState(false)
   const [tab, setTab] = useState<AddTab>('url')
   const [url, setUrl] = useState('')
@@ -52,20 +55,26 @@ export default function NodesView({
   const fileRef = useRef<HTMLInputElement | null>(null)
 
   const load = async () => {
+    setLoading(true)
     try {
       const [s, n] = await Promise.all([api<Subscription[]>('/api/subscriptions'), api<NodeInfo[]>('/api/nodes')])
       setSubs(Array.isArray(s) ? s : [])
       setNodes(Array.isArray(n) ? n : [])
+      setLoadError('')
     } catch (e: any) {
-      notify(e?.message || '加载失败', 'error')
+      setLoadError(e?.message || '无法连接 Vane 核心')
     } finally {
       setLoading(false)
     }
   }
 
   useEffect(() => {
+    if (!online) {
+      setLoading(false)
+      return
+    }
     load()
-  }, [])
+  }, [online])
 
   const filteredNodes = useMemo(() => {
     const q = query.trim().toLowerCase()
@@ -454,7 +463,20 @@ export default function NodesView({
       )}
 
       {/* Nodes list */}
-      {loading ? (
+      {!online || loadError ? (
+        <div className="flex flex-col items-center justify-center rounded-[24px] bg-g-surface px-6 py-14 text-center">
+          <div className="flex h-12 w-12 items-center justify-center rounded-full bg-g-red/10 text-g-red">
+            <Icon name="alert" className="h-5 w-5" />
+          </div>
+          <p className="mt-4 text-sm text-g-text">无法连接 Vane 核心</p>
+          <p className="mt-1 max-w-md break-all text-xs text-g-muted">
+            {online ? loadError : '后台服务暂不可用，连接恢复后会自动刷新'}
+          </p>
+          <button className="btn-ghost mt-4" disabled={!online || loading} onClick={() => load()}>
+            {loading ? <Spinner className="h-4 w-4" /> : '重新加载'}
+          </button>
+        </div>
+      ) : loading ? (
         <div className="flex justify-center py-16">
           <Spinner className="h-5 w-5 text-g-accent" />
         </div>

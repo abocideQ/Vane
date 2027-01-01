@@ -139,6 +139,102 @@ func (s *Switcher) SmartFallbackProxy() bool {
 	return s.smartFallbackProxy
 }
 
+type proxySnapshotter interface {
+	GetProxy(ctx context.Context, name string) (mihomo.ProxyInfo, error)
+}
+
+// selectWithRollback selects all target groups concurrently, restoring the
+// previous group selections if any of the selections fails.
+func (s *Switcher) selectWithRollback(ctx context.Context, targets map[string]string) error {
+	groups := make([]string, 0, len(targets))
+	for g := range targets {
+		groups = append(groups, g)
+	}
+	sort.Strings(groups)
+
+	previous := make(map[string]string, len(groups))
+	if getter, ok := s.ctrl.(proxySnapshotter); ok {
+		for _, g := range groups {
+			if info, err := getter.GetProxy(ctx, g); err == nil && info.Now != "" {
+				previous[g] = info.Now
+			}
+		}
+	}
+	oldTargets := Targets(s.current, s.smartFallbackProxy)
+	for _, g := range groups {
+		if previous[g] == "" {
+			previous[g] = oldTargets[g]
+		}
+	}
+
+	type sel struct {
+		group string
+		err   error
+	}
+	results := make([]sel, len(groups))
+	var wg sync.WaitGroup
+	for i, g := range groups {
+		wg.Add(1)
+		go func(i int, group string) {
+			defer wg.Done()
+			err := s.ctrl.SelectProxy(ctx, group, targets[group])
+			if err != nil {
+				err = fmt.Errorf("select %s=%s: %w", group, targets[group], err)
+			}
+			results[i] = sel{group: group, err: err}
+		}(i, g)
+	}
+	wg.Wait()
+
+	var errs []error
+	for _, r := range results {
+		if r.err != nil {
+			errs = append(errs, r.err)
+		}
+	}
+	if len(errs) == 0 {
+		return nil
+	}
+	// Roll back every group whose selection may have been changed.
+	var rollbackErrs []error
+	for _, g := range groups {
+		prev := previous[g]
+		if prev == "" || prev == targets[g] {
+			continue
+		}
+		if err := s.ctrl.SelectProxy(ctx, g, prev); err != nil {
+			rollbackErrs = append(rollbackErrs, fmt.Errorf("rollback %s=%s: %w", g, prev, err))
+		}
+	}
+	return errors.Join(append(errs, rollbackErrs...)...)
+}
+
+// Reapply restores the strategy group selections for mode m without closing
+// connections (used after runtime config reloads).
+func (s *Switcher) Reapply(ctx context.Context, m Mode) error {
+	switch m {
+	case Smart, Global, Direct:
+	default:
+		return fmt.Errorf("invalid mode %q", m)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	targets := Targets(m, s.smartFallbackProxy)
+	if err := s.selectWithRollback(ctx, targets); err != nil {
+		return err
+	}
+	s.current = m
+	return nil
+}
+
+// SetCurrent updates the recorded mode without touching the controller (used
+// when falling back to smart mode while the kernel is not available).
+func (s *Switcher) SetCurrent(m Mode) {
+	s.mu.Lock()
+	s.current = m
+	s.mu.Unlock()
+}
+
 // Apply switches to mode m: concurrently selects the three strategy groups,
 // then terminates every non-guarded connection.
 func (s *Switcher) Apply(ctx context.Context, m Mode) (SwitchResult, error) {
@@ -154,39 +250,9 @@ func (s *Switcher) Apply(ctx context.Context, m Mode) (SwitchResult, error) {
 	targets := Targets(m, s.smartFallbackProxy)
 	res := SwitchResult{Mode: m, Targets: targets}
 
-	type sel struct {
-		group, target string
-		err           error
-	}
-	groups := make([]string, 0, len(targets))
-	for g := range targets {
-		groups = append(groups, g)
-	}
-	sort.Strings(groups)
-	results := make([]sel, len(groups))
-	var wg sync.WaitGroup
-	for i, g := range groups {
-		wg.Add(1)
-		go func(i int, group string) {
-			defer wg.Done()
-			target := targets[group]
-			err := s.ctrl.SelectProxy(ctx, group, target)
-			if err != nil {
-				err = fmt.Errorf("select %s=%s: %w", group, target, err)
-			}
-			results[i] = sel{group: group, target: target, err: err}
-		}(i, g)
-	}
-	wg.Wait()
-	var errs []error
-	for _, r := range results {
-		if r.err != nil {
-			errs = append(errs, r.err)
-		}
-	}
-	if len(errs) > 0 {
+	if err := s.selectWithRollback(ctx, targets); err != nil {
 		res.ElapsedMs = float64(s.now().Sub(start).Microseconds()) / 1000
-		return res, errors.Join(errs...)
+		return res, err
 	}
 
 	// Collect and selectively terminate connections.

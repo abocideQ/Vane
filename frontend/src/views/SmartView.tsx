@@ -21,26 +21,62 @@ const DECISION_COLOR: Record<string, string> = {
   AUTO: 'text-g-muted',
 }
 
-const TARGETS: { value: string; label: string }[] = [
+const BASE_TARGETS: { value: string; label: string }[] = [
   { value: 'DIRECT', label: '直连' },
   { value: 'PROXY', label: '代理' },
   { value: 'REJECT', label: '阻断' },
-  { value: 'PROXY:US', label: '代理 · 美国' },
-  { value: 'PROXY:JP', label: '代理 · 日本' },
-  { value: 'PROXY:HK', label: '代理 · 香港' },
-  { value: 'PROXY:SG', label: '代理 · 新加坡' },
-  { value: 'PROXY:TW', label: '代理 · 台湾' },
-  { value: 'PROXY:UK', label: '代理 · 英国' },
 ]
 
+const REGION_LABELS: Record<string, string> = {
+  US: '美国',
+  JP: '日本',
+  HK: '香港',
+  SG: '新加坡',
+  TW: '台湾',
+  UK: '英国',
+  KR: '韩国',
+  DE: '德国',
+  FR: '法国',
+  CA: '加拿大',
+  AU: '澳大利亚',
+  IN: '印度',
+  RU: '俄罗斯',
+}
+
+const SCRIPT_DRAFT_KEY = 'vane.script.draft'
+let memoryScriptDraft = ''
+
+function readScriptDraft(): string {
+  try {
+    return localStorage.getItem(SCRIPT_DRAFT_KEY) ?? memoryScriptDraft
+  } catch {
+    return memoryScriptDraft
+  }
+}
+
+function writeScriptDraft(value: string) {
+  memoryScriptDraft = value
+  try {
+    if (value) localStorage.setItem(SCRIPT_DRAFT_KEY, value)
+    else localStorage.removeItem(SCRIPT_DRAFT_KEY)
+  } catch {
+    /* ignore storage errors */
+  }
+}
+
 function decisionLabel(d: string): string {
-  if (d.startsWith('PROXY:')) return `代理 · ${d.slice(6)}`
+  if (d.startsWith('PROXY:')) return `代理 · ${REGION_LABELS[d.slice(6).toUpperCase()] || d.slice(6)}`
   return DECISION_TEXT[d] || d
 }
 
 function targetLabel(t: string): string {
-  const found = TARGETS.find((x) => x.value.toUpperCase() === t.toUpperCase())
-  return found ? found.label : t
+  const found = BASE_TARGETS.find((x) => x.value.toUpperCase() === t.toUpperCase())
+  if (found) return found.label
+  if (t.toUpperCase().startsWith('PROXY:')) {
+    const code = t.slice(6).toUpperCase()
+    return `代理 · ${REGION_LABELS[code] || code}`
+  }
+  return t
 }
 
 function friendlyReason(e: LearningEntry): string {
@@ -89,6 +125,7 @@ export default function SmartView({
   const [savedSource, setSavedSource] = useState('')
   const [template, setTemplate] = useState('')
   const [scriptLoading, setScriptLoading] = useState(true)
+  const [scriptLoaded, setScriptLoaded] = useState(false)
   const [saving, setSaving] = useState(false)
   const [compileError, setCompileError] = useState('')
   const [refOpen, setRefOpen] = useState(false)
@@ -98,6 +135,25 @@ export default function SmartView({
   const [testIP, setTestIP] = useState('')
   const [testing, setTesting] = useState(false)
   const [testResult, setTestResult] = useState<ScriptResult | null>(null)
+
+  const targetOptions = useMemo(() => {
+    const opts = [...BASE_TARGETS]
+    const regions = status.regionGroups ?? []
+    for (const raw of regions) {
+      const code = raw.toUpperCase()
+      const value = `PROXY:${code}`
+      if (!opts.some((x) => x.value === value)) {
+        opts.push({ value, label: `代理 · ${REGION_LABELS[code] || code}` })
+      }
+    }
+    return opts
+  }, [status.regionGroups])
+
+  useEffect(() => {
+    if (ovTarget.startsWith('PROXY:') && !targetOptions.some((x) => x.value === ovTarget)) {
+      setOvTarget('DIRECT')
+    }
+  }, [targetOptions, ovTarget])
 
   const loadOverrides = async () => {
     try {
@@ -115,16 +171,39 @@ export default function SmartView({
       .catch(() => {})
     api<{ source: string; compileError?: string; defaultTemplate?: string }>('/api/script')
       .then((res) => {
-        setSource(res.source || '')
-        setSavedSource(res.source || '')
+        const saved = res.source || ''
+        setSavedSource(saved)
         setCompileError(res.compileError || '')
         setTemplate(res.defaultTemplate || '')
+        const draft = readScriptDraft()
+        if (draft && draft !== saved) setSource(draft)
+        else {
+          setSource(saved)
+          if (draft) writeScriptDraft('')
+        }
+        setScriptLoaded(true)
       })
       .catch((e: any) => notify(e?.message || '加载脚本失败', 'error'))
       .finally(() => setScriptLoading(false))
   }, [])
 
   const dirty = source !== savedSource
+
+  useEffect(() => {
+    if (!scriptLoaded) return
+    if (source !== savedSource) writeScriptDraft(source)
+    else writeScriptDraft('')
+  }, [source, savedSource, scriptLoaded])
+
+  useEffect(() => {
+    if (!dirty) return
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault()
+      e.returnValue = '当前脚本有未保存修改'
+    }
+    window.addEventListener('beforeunload', onBeforeUnload)
+    return () => window.removeEventListener('beforeunload', onBeforeUnload)
+  }, [dirty])
 
   const lock = async (host: string, target: 'DIRECT' | 'PROXY') => {
     const key = `${host}:${target}`
@@ -150,6 +229,17 @@ export default function SmartView({
     }
     if (!host) {
       notify('请输入域名', 'error')
+      return
+    }
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(host) || /[/?#@\s]/.test(host)) {
+      notify('请输入纯域名（如 example.com），不要包含协议、路径或空格', 'error')
+      return
+    }
+    const isIP = /^[0-9a-fA-F:.]+$/.test(host) && (host.includes(':') || /^\d{1,3}(\.\d{1,3}){3}$/.test(host))
+    const isCIDR = /^[0-9a-fA-F:.]+(\/\d{1,3})$/.test(host)
+    const isDomain = /^[a-zA-Z0-9_](?:[a-zA-Z0-9_-]{0,61}[a-zA-Z0-9_])?(?:\.[a-zA-Z0-9_](?:[a-zA-Z0-9_-]{0,61}[a-zA-Z0-9_])?)+$/.test(host)
+    if (!isIP && !isCIDR && !isDomain) {
+      notify('请输入有效域名（如 example.com），不要包含协议或路径', 'error')
       return
     }
     if (ovBusy) return
@@ -308,7 +398,7 @@ export default function SmartView({
               onKeyDown={(e) => e.key === 'Enter' && addOverride()}
             />
             <select className="input w-full px-3 sm:w-36" value={ovTarget} onChange={(e) => setOvTarget(e.target.value)}>
-              {TARGETS.map((t) => (
+              {targetOptions.map((t) => (
                 <option key={t.value} value={t.value} className="bg-g-surface">
                   {t.label}
                 </option>
@@ -377,7 +467,14 @@ export default function SmartView({
                       <button className="btn-ghost btn-sm" onClick={() => setRefOpen(true)}>
                         ? 语法参考
                       </button>
-                      <button className="btn-ghost btn-sm" onClick={() => setSource(template)} title="恢复默认模板">
+                      <button
+                        className="btn-ghost btn-sm"
+                        onClick={() => {
+                          if (dirty && !window.confirm('当前脚本有未保存修改，确定要恢复默认模板吗？')) return
+                          setSource(template)
+                        }}
+                        title="恢复默认模板"
+                      >
                         恢复模板
                       </button>
                       <button className="btn-primary btn-sm" disabled={saving || !dirty} onClick={saveScript}>

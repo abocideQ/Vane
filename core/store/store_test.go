@@ -81,6 +81,32 @@ func TestSubscriptionsPersistence(t *testing.T) {
 	}
 }
 
+func TestSaveSubscriptionIfCurrent(t *testing.T) {
+	st := openTemp(t)
+	now := time.Now()
+	rec := Subscription{ID: "s1", Name: "a", UpdatedAt: now}
+	if err := st.SaveSubscription(rec); err != nil {
+		t.Fatal(err)
+	}
+	next := rec
+	next.Name = "b"
+	next.UpdatedAt = now.Add(time.Minute)
+	if err := st.SaveSubscriptionIfCurrent(next, now); err != nil {
+		t.Fatalf("matching version should save: %v", err)
+	}
+	stale := rec
+	stale.Name = "stale"
+	if err := st.SaveSubscriptionIfCurrent(stale, now); err != ErrSubscriptionConflict {
+		t.Fatalf("stale write should conflict, got %v", err)
+	}
+	if err := st.DeleteSubscription("s1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveSubscriptionIfCurrent(rec, now); err != ErrSubscriptionConflict {
+		t.Fatalf("deleted subscription write should conflict, got %v", err)
+	}
+}
+
 func TestOverridesAndScript(t *testing.T) {
 	st := openTemp(t)
 	if err := st.UpsertOverride(Override{Host: "Amazon.COM", Target: "PROXY"}); err != nil {

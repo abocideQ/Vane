@@ -443,7 +443,7 @@ func (s *Server) matchOverride(host string) (store.Override, bool) {
 		if oh == host {
 			return overrides[i], true
 		}
-		if root != "" && oh == root && rootMatch == nil {
+		if root != "" && oh == root && !strings.EqualFold(overrides[i].Type, "domain") && rootMatch == nil {
 			rootMatch = &overrides[i]
 		}
 	}

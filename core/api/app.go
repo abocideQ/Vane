@@ -96,6 +96,9 @@ type App struct {
 	reloadMu      sync.Mutex // serializes runtime.yaml regeneration + reload
 	shutdownHooks []func(context.Context)
 
+	subRefreshMu      sync.Mutex
+	subRefreshCancels map[string]*subRefreshEntry
+
 	trafficUp   atomic.Int64
 	trafficDown atomic.Int64
 }
@@ -241,10 +244,17 @@ func freeTCPPort() (int, error) {
 }
 
 func (a *App) resolveMihomoPath() string {
+	a.mu.RLock()
+	setting := a.settings.MihomoPath
+	a.mu.RUnlock()
+	return a.resolveMihomoPathValue(setting)
+}
+
+func (a *App) resolveMihomoPathValue(setting string) string {
 	if env := strings.TrimSpace(os.Getenv("VANE_MIHOMO_PATH")); env != "" {
 		return env
 	}
-	if p := strings.TrimSpace(a.settings.MihomoPath); p != "" {
+	if p := strings.TrimSpace(setting); p != "" {
 		return p
 	}
 	if p := strings.TrimSpace(a.opts.MihomoPath); p != "" {
@@ -357,6 +367,16 @@ func (a *App) Start(ctx context.Context) error {
 	}
 
 	settings := a.settingsSnapshot()
+	if settings.Mode == string(mode.Global) && !a.hasProxyNodes() {
+		settings.Mode = string(mode.Smart)
+		a.mu.Lock()
+		a.settings.Mode = settings.Mode
+		a.settings.LastMode = settings.Mode
+		a.mu.Unlock()
+		a.modeSw.SetCurrent(mode.Smart)
+		_ = a.store.SaveSettings(settings)
+		a.logs.Warnf("[vane] 当前没有可用节点，已从全局代理回退为智能模式")
+	}
 	direct := platform.NewDirectDialFunc(platform.DefaultRoutingMark())
 	relayAddr := fmt.Sprintf("127.0.0.1:%d", a.relayPort)
 	dohClient := router.NewDoHClient(relayAddr)
@@ -401,8 +421,7 @@ func (a *App) Start(ctx context.Context) error {
 	}
 
 	// Start mihomo sidecar.
-	mgr := mihomo.NewManager(a.mihomoPath, a.workDir, a.runtimePath, fmt.Sprintf("127.0.0.1:%d", a.controllerPort), a.secret)
-	mgr.SetLogger(func(line string) { a.logs.Add("kernel", line) })
+	mgr := a.newKernelManager(a.mihomoPath)
 	a.mu.Lock()
 	a.mihomoMgr = mgr
 	a.mu.Unlock()
@@ -554,6 +573,10 @@ func (a *App) seedGeoData() {
 	}
 	if cwd, err := os.Getwd(); err == nil {
 		dirs = append(dirs, filepath.Join(cwd, "geo"), cwd)
+	}
+	if bin := strings.TrimSpace(a.mihomoPath); bin != "" {
+		bd := filepath.Dir(bin)
+		dirs = append(dirs, filepath.Join(bd, "geo"), bd)
 	}
 	dirs = append(dirs, filepath.Join(a.dataDir, "geo"), a.dataDir)
 	for _, t := range targets {
@@ -709,8 +732,23 @@ func (a *App) snapshotConfigLocked() (mihomo.ConfigOptions, error) {
 	}, nil
 }
 
-// reloadRuntime regenerates runtime.yaml and hot-reloads mihomo. It is used
-// for node / guard / override / port changes, never for three-way mode switching.
+func writeFileAtomic(path string, data []byte) error {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		if werr := os.WriteFile(path, data, 0o600); werr != nil {
+			return werr
+		}
+	}
+	return nil
+}
+
+// reloadRuntime regenerates runtime.yaml, validates it with a temporary file,
+// and only then hot-reloads mihomo. A rejected config leaves the old config,
+// kernel process and database untouched. It never closes user connections.
 func (a *App) reloadRuntime(ctx context.Context) error {
 	a.reloadMu.Lock()
 	defer a.reloadMu.Unlock()
@@ -732,21 +770,52 @@ func (a *App) reloadRuntime(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	tmp := a.runtimePath + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return fmt.Errorf("write runtime.yaml: %w", err)
-	}
-	if err := os.Rename(tmp, a.runtimePath); err != nil {
-		_ = os.Remove(tmp)
-		if werr := os.WriteFile(a.runtimePath, data, 0o600); werr != nil {
-			return fmt.Errorf("write runtime.yaml: %w", werr)
-		}
-	}
 
 	a.mu.RLock()
 	mgr := a.mihomoMgr
 	settings := a.settings
 	a.mu.RUnlock()
+
+	bin := ""
+	if mgr != nil {
+		bin = mgr.BinPath()
+		if _, statErr := os.Stat(bin); statErr == nil {
+			f, ferr := os.CreateTemp(a.workDir, ".runtime-check-*.yaml")
+			if ferr != nil {
+				return fmt.Errorf("create config validation file: %w", ferr)
+			}
+			tmpName := f.Name()
+			_, werr := f.Write(data)
+			cerr := f.Close()
+			if werr != nil {
+				_ = os.Remove(tmpName)
+				return fmt.Errorf("write config validation file: %w", werr)
+			}
+			if cerr != nil {
+				_ = os.Remove(tmpName)
+				return fmt.Errorf("write config validation file: %w", cerr)
+			}
+			verr := mgr.CheckConfig(ctx, tmpName)
+			_ = os.Remove(tmpName)
+			if verr != nil {
+				a.logs.Warnf("[vane] 新配置校验失败，已保留原配置与旧内核: %v", verr)
+				return verr
+			}
+		}
+	}
+
+	oldData, oldErr := os.ReadFile(a.runtimePath)
+	oldExists := oldErr == nil
+	restoreOld := func() {
+		if oldExists {
+			_ = writeFileAtomic(a.runtimePath, oldData)
+		} else {
+			_ = os.Remove(a.runtimePath)
+		}
+	}
+	if err := writeFileAtomic(a.runtimePath, data); err != nil {
+		return fmt.Errorf("write runtime.yaml: %w", err)
+	}
 	if mgr == nil {
 		return nil
 	}
@@ -754,23 +823,26 @@ func (a *App) reloadRuntime(ctx context.Context) error {
 	defer cancel()
 	if mgr.IsRunning() {
 		if err := mgr.Reload(rctx); err != nil {
-			a.logs.Warnf("[vane] mihomo 热重载失败(%v)，尝试重启内核", err)
-			if err2 := mgr.Restart(rctx); err2 != nil {
-				a.logs.Errorf("[vane] mihomo 重启失败: %v", err2)
-				return fmt.Errorf("reload kernel: %w", err2)
-			}
+			restoreOld()
+			a.logs.Warnf("[vane] mihomo 热重载失败，已保留旧配置与旧内核: %v", err)
+			return fmt.Errorf("reload kernel: %w", err)
 		}
-		if _, err := a.modeSw.Apply(rctx, parseModeOr(settings.Mode, mode.Smart)); err != nil {
-			a.logs.Warnf("[vane] 重载后重新应用模式失败: %v", err)
+		if err := a.modeSw.Reapply(rctx, parseModeOr(settings.Mode, mode.Smart)); err != nil {
+			a.logs.Warnf("[vane] 重载后恢复模式分组失败: %v", err)
 		}
 		return nil
 	}
 	// Kernel currently not running: try to start it with the fresh config.
 	if err := mgr.Start(rctx); err != nil {
+		if _, statErr := os.Stat(bin); statErr == nil {
+			restoreOld()
+			a.logs.Warnf("[vane] 新配置启动 mihomo 失败，已恢复旧配置: %v", err)
+			return fmt.Errorf("start kernel: %w", err)
+		}
 		a.logs.Warnf("[vane] 配置已更新，但 mihomo 内核未启动: %v", err)
 		return nil
 	}
-	if _, err := a.modeSw.Apply(rctx, parseModeOr(settings.Mode, mode.Smart)); err != nil {
+	if err := a.modeSw.Reapply(rctx, parseModeOr(settings.Mode, mode.Smart)); err != nil {
 		a.logs.Warnf("[vane] 重新应用模式失败: %v", err)
 	}
 	return nil
@@ -801,6 +873,9 @@ func (a *App) kernelHealthy(ctx context.Context) bool {
 
 // SetMode performs a three-way hot switch (no config reload, no kernel restart).
 func (a *App) SetMode(ctx context.Context, m mode.Mode) (mode.SwitchResult, error) {
+	if m == mode.Global && !a.hasProxyNodes() {
+		return mode.SwitchResult{Mode: m, Targets: mode.Targets(m, a.modeSw.SmartFallbackProxy())}, errors.New("当前没有可用节点，无法开启全局代理，请先添加订阅")
+	}
 	res, err := a.modeSw.Apply(ctx, m)
 	if err != nil {
 		a.logs.Warnf("[vane] 模式切换 %s 失败: %v", m, err)
@@ -945,7 +1020,13 @@ func (a *App) SetPower(ctx context.Context, enabled bool) (PowerResult, error) {
 
 	if enabled {
 		if !a.kernelHealthy(ctx) {
-			return PowerResult{Powered: false, Mode: curMode, Takeover: s.Takeover}, errors.New("mihomo 内核未运行，无法开启代理")
+			if err := a.ensureKernelRunning(ctx); err != nil {
+				return PowerResult{Powered: false, Mode: curMode, Takeover: s.Takeover}, err
+			}
+			curMode = a.modeSw.Current()
+		}
+		if !a.hasProxyNodes() {
+			return PowerResult{Powered: false, Mode: curMode, Takeover: s.Takeover}, errors.New("当前没有可用节点，请先添加订阅后再开启代理")
 		}
 		targetMode := curMode
 		if targetMode == mode.Direct {
@@ -953,6 +1034,9 @@ func (a *App) SetPower(ctx context.Context, enabled bool) (PowerResult, error) {
 			if targetMode == mode.Direct {
 				targetMode = mode.Smart
 			}
+		}
+		if targetMode == mode.Global && !a.hasProxyNodes() {
+			return PowerResult{Powered: false, Mode: curMode, Takeover: s.Takeover}, errors.New("当前没有可用节点，无法开启全局代理，请先添加订阅")
 		}
 		targetTakeover := s.Takeover
 		note := ""
@@ -1154,17 +1238,68 @@ func (a *App) UpdateSettings(ctx context.Context, patch SettingsPatch) (store.Se
 		a.mu.Unlock()
 		return old, errors.New("port conflicts with Vane internal port")
 	}
-	a.settings = s
+	if s.MixedPort != old.MixedPort && !portAvailable(s.MixedPort, s.AllowLAN) {
+		a.mu.Unlock()
+		return old, fmt.Errorf("端口 %d 已被占用", s.MixedPort)
+	}
+	pathChanged := s.MihomoPath != old.MihomoPath
+	newBin := ""
+	if pathChanged {
+		newBin = a.resolveMihomoPathValue(s.MihomoPath)
+	}
 	a.mu.Unlock()
 
+	if pathChanged {
+		if err := mihomo.CheckBinary(ctx, newBin); err != nil {
+			return old, fmt.Errorf("内核路径无效: %w", err)
+		}
+	}
+
+	autoStartChanged := s.AutoStart != old.AutoStart
+	exePath := ""
+	if autoStartChanged {
+		var err error
+		exePath, err = os.Executable()
+		if err != nil {
+			return old, err
+		}
+		if err := a.plat.SetAutoStart(s.AutoStart, exePath); err != nil {
+			return old, fmt.Errorf("设置开机自启失败: %w", err)
+		}
+	}
+
+	rollback := func(reason error) (store.Settings, error) {
+		a.mu.Lock()
+		a.settings = old
+		a.mu.Unlock()
+		_ = a.store.SaveSettings(old)
+		if autoStartChanged && exePath != "" {
+			_ = a.plat.SetAutoStart(old.AutoStart, exePath)
+		}
+		a.mu.RLock()
+		rs := a.routerSrv
+		a.mu.RUnlock()
+		if rs != nil {
+			rs.SetStagger(time.Duration(old.StaggerMs) * time.Millisecond)
+		}
+		a.modeSw.SetSmartFallbackProxy(old.SmartFallbackProxy)
+		return old, reason
+	}
+
+	a.mu.Lock()
+	a.settings = s
+	a.mu.Unlock()
 	if err := a.store.SaveSettings(s); err != nil {
+		if autoStartChanged && exePath != "" {
+			_ = a.plat.SetAutoStart(old.AutoStart, exePath)
+		}
 		a.mu.Lock()
 		a.settings = old
 		a.mu.Unlock()
 		return old, err
 	}
 
-	// Stagger threshold can be updated live.
+	// Stagger threshold and smart fallback can be updated live.
 	if s.StaggerMs != old.StaggerMs || s.SmartFallbackProxy != old.SmartFallbackProxy {
 		a.mu.RLock()
 		rs := a.routerSrv
@@ -1182,48 +1317,49 @@ func (a *App) UpdateSettings(ctx context.Context, patch SettingsPatch) (store.Se
 			}
 		}
 	}
-
-	// Auto start.
-	if s.AutoStart != old.AutoStart {
-		exe, err := os.Executable()
-		if err != nil {
-			return s, err
-		}
-		if err := a.plat.SetAutoStart(s.AutoStart, exe); err != nil {
-			a.mu.Lock()
-			a.settings.AutoStart = old.AutoStart
-			bad := a.settings
-			a.mu.Unlock()
-			_ = a.store.SaveSettings(bad)
-			return bad, fmt.Errorf("设置开机自启失败: %w", err)
-		}
+	if autoStartChanged {
 		a.logs.Infof("[vane] 开机自启: %v", s.AutoStart)
 	}
 
-	// Kernel binary path change -> reconfigure kernel.
-	if s.MihomoPath != old.MihomoPath {
-		a.mu.Lock()
-		a.mihomoPath = a.resolveMihomoPathLocked()
-		a.mu.Unlock()
-		if err := a.restartKernel(ctx); err != nil {
+	kernelSwitched := false
+	if pathChanged {
+		if err := a.switchKernel(ctx, newBin); err != nil {
 			a.logs.Warnf("[vane] 切换内核路径后重启失败: %v", err)
-			return s, err
+			return rollback(err)
 		}
+		kernelSwitched = true
 	}
 
 	needReload := s.MixedPort != old.MixedPort || s.AllowLAN != old.AllowLAN ||
 		s.LogLevel != old.LogLevel || !stringSlicesMapEqual(s.CustomRegionGroups, old.CustomRegionGroups)
 	if needReload {
 		if err := a.reloadRuntime(ctx); err != nil {
-			return s, err
+			if kernelSwitched {
+				_ = a.switchKernel(ctx, a.resolveMihomoPathValue(old.MihomoPath))
+			}
+			return rollback(err)
 		}
 	}
+
+	if s.MixedPort != old.MixedPort && a.kernelRunning() {
+		if err := waitProxyListen(ctx, s.MixedPort, 3*time.Second); err != nil {
+			reason := fmt.Errorf("代理端口 %d 启动失败: %w", s.MixedPort, err)
+			_, _ = rollback(reason)
+			_ = a.reloadRuntime(ctx)
+			return old, reason
+		}
+	}
+
 	// In system-proxy takeover mode, changing the mixed port must immediately
 	// re-point the OS proxy and the persisted dirty flag to the new port.
 	if s.Takeover == store.TakeoverSystemProxy && s.MixedPort != old.MixedPort {
 		newAddr := fmt.Sprintf("127.0.0.1:%d", s.MixedPort)
 		if err := a.plat.SetSystemProxy(newAddr); err != nil {
-			return s, fmt.Errorf("更新系统代理端口失败: %w", err)
+			reason := fmt.Errorf("更新系统代理端口失败: %w", err)
+			_, _ = rollback(reason)
+			_ = a.reloadRuntime(ctx)
+			_ = a.plat.SetSystemProxy(fmt.Sprintf("127.0.0.1:%d", old.MixedPort))
+			return old, reason
 		}
 		if df, err := a.store.GetDirtyFlag(); err == nil && df != nil {
 			df.Addr = newAddr
@@ -1238,37 +1374,50 @@ func (a *App) UpdateSettings(ctx context.Context, patch SettingsPatch) (store.Se
 }
 
 func (a *App) resolveMihomoPathLocked() string {
-	if p := strings.TrimSpace(a.settings.MihomoPath); p != "" {
-		return p
-	}
-	return a.resolveMihomoPath()
+	return a.resolveMihomoPathValue(a.settings.MihomoPath)
 }
 
-func (a *App) restartKernel(ctx context.Context) error {
+// switchKernel stops the old sidecar and starts a validated replacement. If
+// the new binary fails to start, the previous kernel is restored.
+func (a *App) switchKernel(ctx context.Context, newBin string) error {
 	a.mu.RLock()
-	mgr := a.mihomoMgr
-	bin := a.mihomoPath
+	oldMgr := a.mihomoMgr
+	oldBin := a.mihomoPath
+	oldRunning := oldMgr != nil && oldMgr.IsRunning()
 	a.mu.RUnlock()
-	wasRunning := mgr != nil && mgr.IsRunning()
-	if mgr != nil {
-		_ = mgr.Stop()
+	if oldMgr != nil {
+		if err := oldMgr.Stop(); err != nil {
+			return err
+		}
 	}
-	newMgr := mihomo.NewManager(bin, a.workDir, a.runtimePath, fmt.Sprintf("127.0.0.1:%d", a.controllerPort), a.secret)
-	newMgr.SetLogger(func(line string) { a.logs.Add("kernel", line) })
+	newMgr := a.newKernelManager(newBin)
 	a.mu.Lock()
 	a.mihomoMgr = newMgr
+	a.mihomoPath = newBin
 	a.mu.Unlock()
-	if !wasRunning && !a.kernelDesired() {
+	if !a.kernelDesired() {
 		return nil
 	}
 	rctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 	if err := newMgr.Start(rctx); err != nil {
-		return err
+		restore := a.newKernelManager(oldBin)
+		a.mu.Lock()
+		a.mihomoMgr = restore
+		a.mihomoPath = oldBin
+		a.mu.Unlock()
+		if oldRunning {
+			if rerr := restore.Start(rctx); rerr != nil {
+				a.logs.Errorf("[vane] 恢复旧内核失败: %v", rerr)
+			}
+		}
+		return fmt.Errorf("启动新内核失败，已恢复旧内核: %w", err)
 	}
 	m := parseModeOr(a.settingsSnapshot().Mode, mode.Smart)
-	_, err := a.modeSw.Apply(rctx, m)
-	return err
+	if err := a.modeSw.Reapply(rctx, m); err != nil {
+		a.logs.Warnf("[vane] 切换内核后应用模式失败: %v", err)
+	}
+	return nil
 }
 
 func (a *App) kernelDesired() bool {
@@ -1513,6 +1662,9 @@ func (a *App) AddSubscription(ctx context.Context, req SubscriptionRequest) (sto
 	}
 	a.logs.Infof("[vane] 添加订阅「%s」：%d 个节点", rec.Name, len(nodes))
 	if err := a.reloadRuntime(ctx); err != nil {
+		// Invalid subscriptions must not be left behind when the kernel
+		// rejects the generated configuration.
+		_ = a.store.DeleteSubscription(rec.ID)
 		return rec, err
 	}
 	return rec, nil
@@ -1548,29 +1700,57 @@ func (a *App) RefreshSubscription(ctx context.Context, id string) (store.Subscri
 	if rec.URL == "" {
 		return *rec, errors.New("该订阅不是 URL 订阅，无法刷新")
 	}
-	data, ui, err := fetchSubscription(ctx, rec.URL)
+	old := *rec
+	expected := rec.UpdatedAt
+
+	rctx, cancel := context.WithCancel(ctx)
+	entry := a.registerSubRefresh(id, cancel)
+	defer a.unregisterSubRefresh(id, entry)
+
+	saveErr := func(rec *store.Subscription, cause error) (store.Subscription, error) {
+		rec.LastError = cause.Error()
+		if serr := a.store.SaveSubscriptionIfCurrent(*rec, expected); serr != nil {
+			if errors.Is(serr, store.ErrSubscriptionConflict) {
+				return old, errors.New("订阅已被删除或已更新，刷新已取消")
+			}
+			return *rec, serr
+		}
+		return *rec, cause
+	}
+
+	data, ui, err := fetchSubscription(rctx, rec.URL)
 	if err != nil {
-		rec.LastError = err.Error()
-		_ = a.store.SaveSubscription(*rec)
-		return *rec, fmt.Errorf("刷新订阅失败: %w", err)
+		if rctx.Err() != nil && ctx.Err() == nil {
+			return old, errors.New("订阅刷新已取消")
+		}
+		return saveErr(rec, fmt.Errorf("刷新订阅失败: %w", err))
 	}
 	proxies, err := sub.Parse(data, rec.Name)
 	if err != nil {
-		rec.LastError = err.Error()
-		_ = a.store.SaveSubscription(*rec)
-		return *rec, fmt.Errorf("解析订阅失败: %w", err)
+		return saveErr(rec, fmt.Errorf("解析订阅失败: %w", err))
 	}
 	existing := a.existingNodeNames(rec.ID)
-	rec.Nodes = sub.DedupeNames(proxies, existing)
+	nodes := sub.DedupeNames(proxies, existing)
+	if len(nodes) == 0 {
+		return saveErr(rec, errors.New("订阅中没有可用节点"))
+	}
+	rec.Nodes = nodes
 	rec.UserInfo = ui
 	rec.UpdatedAt = time.Now()
 	rec.LastError = ""
-	if err := a.store.SaveSubscription(*rec); err != nil {
-		return *rec, err
+	if err := a.store.SaveSubscriptionIfCurrent(*rec, expected); err != nil {
+		if errors.Is(err, store.ErrSubscriptionConflict) {
+			return old, errors.New("订阅已被删除或已更新，刷新已取消")
+		}
+		return old, err
 	}
-	if err := a.reloadRuntime(ctx); err != nil {
-		return *rec, err
+	if err := a.reloadRuntime(rctx); err != nil {
+		rollback := old
+		rollback.LastError = err.Error()
+		_ = a.store.SaveSubscriptionIfCurrent(rollback, rec.UpdatedAt)
+		return rollback, err
 	}
+	a.fallbackGlobalWithoutNodes(rctx, "刷新订阅后没有可用节点")
 	return *rec, nil
 }
 
@@ -1647,11 +1827,14 @@ func (a *App) DeleteSubscription(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
+	a.cancelSubRefresh(id)
 	if err := a.store.DeleteSubscription(id); err != nil {
 		return err
 	}
 	a.logs.Infof("[vane] 删除订阅「%s」", rec.Name)
-	return a.reloadRuntime(ctx)
+	reloadErr := a.reloadRuntime(ctx)
+	a.fallbackGlobalWithoutNodes(ctx, "已删除订阅")
+	return reloadErr
 }
 
 // Subscriptions lists all stored subscriptions.
@@ -1759,15 +1942,64 @@ func normalizeOverrideTarget(t string) (string, error) {
 	return "PROXY:" + upper, nil
 }
 
+func normalizeOverrideHost(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", errors.New("请输入域名")
+	}
+	if strings.Contains(s, "://") {
+		return "", errors.New("请输入域名而不是完整网址（不要包含 http:// 或 https://）")
+	}
+	if strings.ContainsAny(s, "/\\?#@ \t\r\n,") {
+		return "", errors.New("请输入纯域名或 IP，不要包含路径、端口或空格")
+	}
+	s = strings.ToLower(strings.TrimSuffix(s, "."))
+	if s == "" {
+		return "", errors.New("请输入域名")
+	}
+	if _, _, err := net.ParseCIDR(s); err == nil {
+		return s, nil
+	}
+	if ip := net.ParseIP(strings.Trim(s, "[]")); ip != nil {
+		return ip.String(), nil
+	}
+	if !mihomo.ValidDomain(s) {
+		return "", errors.New("无效的域名格式")
+	}
+	return s, nil
+}
+
 // AddOverride writes a permanent layer-2 override, reloads rules and kicks matching connections.
 func (a *App) AddOverride(ctx context.Context, host, target, typ string) (store.Override, error) {
-	host = strings.ToLower(strings.TrimSpace(strings.TrimSuffix(host, ".")))
-	if host == "" || strings.ContainsAny(host, " \t\r\n,") {
-		return store.Override{}, errors.New("invalid host")
+	host, err := normalizeOverrideHost(host)
+	if err != nil {
+		return store.Override{}, err
 	}
 	nt, err := normalizeOverrideTarget(target)
 	if err != nil {
 		return store.Override{}, err
+	}
+	if strings.HasPrefix(nt, "PROXY:") {
+		code := strings.TrimPrefix(nt, "PROXY:")
+		switch code {
+		case "DIRECT", "REJECT", "PROXY", "VANE-PROXY":
+		default:
+			available := a.availableRegionGroups()
+			found := false
+			for _, g := range available {
+				if g == code {
+					found = true
+					break
+				}
+			}
+			if !found {
+				list := "无"
+				if len(available) > 0 {
+					list = strings.Join(available, ", ")
+				}
+				return store.Override{}, fmt.Errorf("地区分组 %s 不存在（当前可用分组: %s）", code, list)
+			}
+		}
 	}
 	if typ != "" && typ != "domain" {
 		return store.Override{}, errors.New("invalid override type")
@@ -1780,7 +2012,7 @@ func (a *App) AddOverride(ctx context.Context, host, target, typ string) (store.
 	if err := a.reloadRuntime(ctx); err != nil {
 		return ov, err
 	}
-	a.disconnectHost(ctx, host)
+	a.disconnectHost(ctx, host, strings.EqualFold(typ, "domain"))
 	a.logs.Infof("[vane] 永久锁定 %s -> %s", host, nt)
 	a.events.Publish("override", ov)
 	return ov, nil
@@ -1792,13 +2024,22 @@ func (a *App) DeleteOverride(ctx context.Context, host string) error {
 	if host == "" {
 		return errors.New("host is required")
 	}
+	exact := false
+	if list, err := a.store.ListOverrides(); err == nil {
+		for _, o := range list {
+			if strings.EqualFold(o.Host, host) {
+				exact = strings.EqualFold(o.Type, "domain")
+				break
+			}
+		}
+	}
 	if err := a.store.DeleteOverride(host); err != nil {
 		return err
 	}
 	if err := a.reloadRuntime(ctx); err != nil {
 		return err
 	}
-	a.disconnectHost(ctx, host)
+	a.disconnectHost(ctx, host, exact)
 	return nil
 }
 
@@ -1807,7 +2048,7 @@ func (a *App) ListOverrides() ([]store.Override, error) {
 	return a.store.ListOverrides()
 }
 
-func (a *App) disconnectHost(ctx context.Context, host string) {
+func (a *App) disconnectHost(ctx context.Context, host string, exact bool) {
 	if !a.kernelHealthy(ctx) {
 		return
 	}
@@ -1824,7 +2065,11 @@ func (a *App) disconnectHost(ctx context.Context, host string) {
 		if h == "" {
 			h = strings.ToLower(c.Metadata.DestinationIP)
 		}
-		if h == norm || strings.HasSuffix(h, "."+norm) {
+		matched := h == norm
+		if !exact {
+			matched = matched || strings.HasSuffix(h, "."+norm)
+		}
+		if matched {
 			if err := a.mihomoClient.CloseConnection(cctx, c.ID); err == nil {
 				kicked++
 			}
@@ -2040,6 +2285,7 @@ type Status struct {
 	AutoStart       bool              `json:"autoStart"`
 	RelayPort       int               `json:"relayPort"`
 	DataDir         string            `json:"dataDir"`
+	RegionGroups    []string          `json:"regionGroups"`
 	UpdateAvailable bool              `json:"updateAvailable"`
 	LatestVersion   string            `json:"latestVersion,omitempty"`
 }
@@ -2083,15 +2329,16 @@ type SystemProxyStatus struct {
 func (a *App) Status(ctx context.Context) Status {
 	s := a.settingsSnapshot()
 	st := Status{
-		Version:   a.version,
-		Platform:  a.plat.Name(),
-		Mode:      string(a.modeSw.Current()),
-		Takeover:  s.Takeover,
-		Settings:  s,
-		Traffic:   TrafficStatus{Up: a.trafficUp.Load(), Down: a.trafficDown.Load()},
-		AutoStart: a.plat.IsAutoStart(selfExePath()),
-		RelayPort: a.relayPort,
-		DataDir:   a.dataDir,
+		Version:      a.version,
+		Platform:     a.plat.Name(),
+		Mode:         string(a.modeSw.Current()),
+		Takeover:     s.Takeover,
+		Settings:     s,
+		Traffic:      TrafficStatus{Up: a.trafficUp.Load(), Down: a.trafficDown.Load()},
+		AutoStart:    a.plat.IsAutoStart(selfExePath()),
+		RelayPort:    a.relayPort,
+		DataDir:      a.dataDir,
+		RegionGroups: a.availableRegionGroups(),
 	}
 
 	a.mu.RLock()

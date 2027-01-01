@@ -243,6 +243,24 @@ func TestServerDNSPollutionFastPath(t *testing.T) {
 	}
 }
 
+func TestExactOverrideDoesNotMatchSubdomain(t *testing.T) {
+	srv := &Server{cfg: Config{Overrides: func() []store.Override {
+		return []store.Override{
+			{Host: "example.test", Target: "REJECT", Type: "domain"},
+			{Host: "parent.test", Target: "DIRECT"},
+		}
+	}}}
+	if _, ok := srv.matchOverride("child.example.test"); ok {
+		t.Errorf("exact override must not match child.example.test")
+	}
+	if ov, ok := srv.matchOverride("example.test"); !ok || ov.Target != "REJECT" {
+		t.Errorf("exact override should match root: %+v %v", ov, ok)
+	}
+	if ov, ok := srv.matchOverride("www.parent.test"); !ok || ov.Target != "DIRECT" {
+		t.Errorf("suffix override should match subdomain: %+v %v", ov, ok)
+	}
+}
+
 func TestCacheEntryRootDomainFallback(t *testing.T) {
 	echoAddr, stopEcho := startEchoServer(t)
 	defer stopEcho()

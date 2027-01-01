@@ -358,12 +358,23 @@ func GenerateConfig(opts ConfigOptions) ([]byte, error) {
 		rules = append(rules, fmt.Sprintf("%s,%s,DIRECT,no-resolve", cidrRuleKind(cidr), cidr))
 	}
 
-	// Layer 2: user permanent locked rules.
+	// Layer 2: user permanent locked rules (exact first, then longer suffix).
 	regionSet := map[string]bool{}
 	for _, n := range regionNames {
 		regionSet[strings.ToUpper(n)] = true
 	}
-	for _, lr := range opts.LockedRules {
+	locked := append([]LockedRule(nil), opts.LockedRules...)
+	sort.SliceStable(locked, func(i, j int) bool {
+		ai, aj := lockedRuleOrder(locked[i]), lockedRuleOrder(locked[j])
+		if ai.kind != aj.kind {
+			return ai.kind < aj.kind
+		}
+		if ai.kind == 1 && ai.length != aj.length {
+			return ai.length > aj.length
+		}
+		return ai.host < aj.host
+	})
+	for _, lr := range locked {
 		line := lockedRuleLine(lr, regionSet)
 		if line != "" {
 			rules = append(rules, line)
@@ -529,6 +540,26 @@ func cidrRuleKind(cidr string) string {
 		return "IP-CIDR6"
 	}
 	return "IP-CIDR"
+}
+
+type ruleOrder struct {
+	kind   int // 0 = exact (domain/IP/CIDR), 1 = suffix
+	length int
+	host   string
+}
+
+func lockedRuleOrder(lr LockedRule) ruleOrder {
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(lr.Host), "."))
+	exact := strings.EqualFold(lr.Type, "domain") || strings.Contains(host, "/") || net.ParseIP(strings.Trim(host, "[]")) != nil
+	if exact {
+		return ruleOrder{kind: 0, host: host}
+	}
+	return ruleOrder{kind: 1, length: len(host), host: host}
+}
+
+// ValidDomain reports whether host is a plausible domain name for a rule.
+func ValidDomain(host string) bool {
+	return isPlausibleDomain(strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), ".")))
 }
 
 // lockedRuleLine renders one layer-2 override into a mihomo rule.
@@ -732,6 +763,25 @@ func matchRegion(def regionDef, lower string, tokens map[string]bool) bool {
 	for _, t := range def.Tags {
 		if tokens[t] {
 			return true
+		}
+	}
+	// Region code directly followed by digits, e.g. JP01 / HK03 / US02.
+	for tok := range tokens {
+		for _, t := range def.Tags {
+			if !strings.HasPrefix(tok, t) || len(tok) == len(t) {
+				continue
+			}
+			rest := tok[len(t):]
+			allDigits := true
+			for _, r := range rest {
+				if r < '0' || r > '9' {
+					allDigits = false
+					break
+				}
+			}
+			if allDigits {
+				return true
+			}
 		}
 	}
 	return false

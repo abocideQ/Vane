@@ -308,6 +308,50 @@ func TestReservedProxyNamesSkipped(t *testing.T) {
 	}
 }
 
+func TestLockedRuleOrdering(t *testing.T) {
+	_, doc := generateSample(t, func(o *ConfigOptions) {
+		o.LockedRules = []LockedRule{
+			{Host: "parent.test", Target: "DIRECT"},
+			{Host: "www.parent.test", Target: "REJECT", Type: "domain"},
+			{Host: "a.parent.test", Target: "REJECT", Type: "domain"},
+		}
+	})
+	rules := toStrings(doc["rules"])
+	idx := func(rule string) int {
+		for i, r := range rules {
+			if r == rule {
+				return i
+			}
+		}
+		return -1
+	}
+	iExactA := idx("DOMAIN,a.parent.test,REJECT")
+	iExactWWW := idx("DOMAIN,www.parent.test,REJECT")
+	iSuffix := idx("DOMAIN-SUFFIX,parent.test,DIRECT")
+	if iExactA < 0 || iExactWWW < 0 || iSuffix < 0 {
+		t.Fatalf("rules missing: %v", rules)
+	}
+	if !(iExactA < iSuffix && iExactWWW < iSuffix) {
+		t.Errorf("exact rules must precede suffix rule: a=%d www=%d suffix=%d", iExactA, iExactWWW, iSuffix)
+	}
+}
+
+func TestRegionCodeFollowedByDigits(t *testing.T) {
+	proxies := []sub.Proxy{
+		{"name": "JP01"}, {"name": "HK03"}, {"name": "US02"},
+		{"name": "US-02"}, {"name": "NotUSED"},
+	}
+	groups := DetectRegionGroups(proxies)
+	if len(groups["JP"]) != 1 || len(groups["HK"]) != 1 || len(groups["US"]) != 2 {
+		t.Errorf("unexpected groups: %+v", groups)
+	}
+	for _, m := range groups["US"] {
+		if m == "NotUSED" {
+			t.Errorf("NotUSED should not be grouped as US: %+v", groups)
+		}
+	}
+}
+
 func TestDetectRegionGroups(t *testing.T) {
 	proxies := []sub.Proxy{
 		{"name": "🇭🇰 香港 IPLC 01"}, {"name": "US 洛杉矶 01"}, {"name": "Japan Tokyo 01"},

@@ -28,7 +28,9 @@ export default function App() {
     }
   })
   const [status, setStatus] = useState<Status | null>(null)
+  const [online, setOnline] = useState(true)
   const [connected, setConnected] = useState(false)
+  const failures = useRef(0)
   const [learning, setLearning] = useState<LearningEntry[]>([])
   const [traffic, setTraffic] = useState({ up: 0, down: 0 })
   const [toast, setToast] = useState<{ msg: string; kind: 'info' | 'success' | 'error' } | null>(null)
@@ -44,13 +46,16 @@ export default function App() {
   const refreshStatus = useCallback(async () => {
     try {
       const s = await api<Status>('/api/status')
+      failures.current = 0
+      setOnline(true)
       setStatus(s)
       if (!seeded.current && s.traffic) {
         seeded.current = true
         setTraffic(s.traffic)
       }
     } catch {
-      /* keep the last status while reconnecting */
+      failures.current += 1
+      if (failures.current >= 2) setOnline(false)
     }
   }, [])
 
@@ -77,7 +82,10 @@ export default function App() {
         retry = window.setTimeout(connect, 1500)
         return
       }
-      ws.onopen = () => setConnected(true)
+      ws.onopen = () => {
+        setConnected(true)
+        refreshStatus()
+      }
       ws.onclose = () => {
         setConnected(false)
         if (!closed) retry = window.setTimeout(connect, 1500)
@@ -96,6 +104,9 @@ export default function App() {
             setTraffic({ up: e.data.up || 0, down: e.data.down || 0 })
           } else if (e.type === 'learning') {
             setLearning((prev) => [e.data as LearningEntry, ...prev].slice(0, 150))
+          } else if (e.type === 'notice') {
+            const msg = typeof e.data === 'string' ? e.data : e.data?.message
+            if (msg) notify(String(msg), 'info')
           } else if (['mode', 'power', 'status', 'node', 'override', 'settings', 'takeover', 'update'].includes(e.type)) {
             refreshStatus()
           }
@@ -114,7 +125,7 @@ export default function App() {
         /* ignore */
       }
     }
-  }, [refreshStatus])
+  }, [refreshStatus, notify])
 
   const toggleCollapsed = () => {
     setCollapsed((v) => {
@@ -129,8 +140,8 @@ export default function App() {
   }
 
   const kernelOK = !!status && status.kernel.running && status.kernel.healthy
-  const statusText = !status ? '连接中' : kernelOK ? '已就绪' : status.kernel.running ? '启动中' : '内核异常'
-  const statusColor = !status ? 'bg-g-dim' : kernelOK ? 'bg-g-green' : status.kernel.running ? 'bg-g-amber' : 'bg-g-red'
+  const statusText = !online ? '无法连接 Vane 核心' : !status ? '连接中' : !kernelOK && status.kernel.running ? '启动中' : kernelOK ? '已就绪' : '内核异常'
+  const statusColor = !online ? 'bg-g-red' : !status ? 'bg-g-dim' : kernelOK ? 'bg-g-green' : status.kernel.running ? 'bg-g-amber' : 'bg-g-red'
   const currentNav = NAV.find((n) => n.key === view) || NAV[0]
 
   return (
@@ -229,17 +240,31 @@ export default function App() {
 
         <main className="flex-1 px-4 pb-28 pt-3 md:px-10 md:pb-16 md:pt-10">
           <div className="mx-auto w-full max-w-[880px]">
-            {!status ? (
-              <div className="flex h-[60vh] flex-col items-center justify-center gap-3 text-g-muted">
-                <Spinner className="h-6 w-6 text-g-accent" />
-                <div className="text-sm">正在连接…</div>
+            {!online && (
+              <div className="mb-4 flex items-center gap-2 rounded-2xl border border-g-red/30 bg-g-red/10 px-4 py-3 text-xs text-g-red">
+                <Icon name="alert" className="h-4 w-4 shrink-0" />
+                无法连接 Vane 核心，正在自动重试…
               </div>
+            )}
+            {!status ? (
+              online ? (
+                <div className="flex h-[60vh] flex-col items-center justify-center gap-3 text-g-muted">
+                  <Spinner className="h-6 w-6 text-g-accent" />
+                  <div className="text-sm">正在连接…</div>
+                </div>
+              ) : (
+                <div className="flex h-[60vh] flex-col items-center justify-center gap-3 rounded-[24px] bg-g-surface px-6 text-center">
+                  <Icon name="alert" className="h-6 w-6 text-g-red" />
+                  <div className="text-sm text-g-text">无法连接 Vane 核心</div>
+                  <div className="text-xs text-g-muted">请确认 Vane 后台正在运行，恢复后会自动重新连接。</div>
+                </div>
+              )
             ) : (
               <div key={view} className="animate-view-in">
                 {view === 'home' && (
                   <HomeView status={status} traffic={traffic} notify={notify} refresh={refreshStatus} onNavigate={setView} />
                 )}
-                {view === 'nodes' && <NodesView status={status} notify={notify} refresh={refreshStatus} />}
+                {view === 'nodes' && <NodesView status={status} online={online} notify={notify} refresh={refreshStatus} />}
                 {view === 'guard' && <GuardView status={status} notify={notify} refresh={refreshStatus} />}
                 {view === 'smart' && (
                   <SmartView status={status} learning={learning} setLearning={setLearning} notify={notify} refresh={refreshStatus} />

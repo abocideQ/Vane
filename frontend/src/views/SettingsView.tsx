@@ -255,8 +255,10 @@ export default function SettingsView({
   const filteredLogs = useMemo(() => {
     const q = logQuery.trim().toLowerCase()
     return logs.filter((l) => {
-      if (logFilter !== 'all' && l.level !== logFilter) return false
-      if (q && !l.message.toLowerCase().includes(q)) return false
+      if (logFilter === 'kernel' && l.source !== 'kernel') return false
+      if (logFilter === 'error' && l.level !== 'error') return false
+      if (logFilter === 'warn' && l.level !== 'warn') return false
+      if (q && !`${l.source || ''} ${l.message}`.toLowerCase().includes(q)) return false
       return true
     })
   }, [logs, logFilter, logQuery])
@@ -319,7 +321,7 @@ export default function SettingsView({
               <div className="mt-0.5 text-xs text-g-muted">登录系统后自动启动 Vane</div>
             </div>
             <Toggle
-              checked={s.autoStart}
+              checked={status.autoStart}
               disabled={!!busy}
               onChange={(v) => patch({ autoStart: v }, 'autoStart', v ? '已开启开机自启' : '已关闭开机自启')}
             />
@@ -579,6 +581,7 @@ export default function SettingsView({
                   filteredLogs.map((l, i) => (
                     <div key={i} className="flex gap-2 whitespace-pre-wrap break-all py-[1px]">
                       <span className="shrink-0 text-g-dim">{formatClock(l.time)}</span>
+                      {l.source && l.source !== 'app' && <span className="shrink-0 text-g-dim">[{l.source}]</span>}
                       <span className={`shrink-0 ${LEVEL_STYLE[l.level] || 'text-g-muted'}`}>{LEVEL_LABEL[l.level] || l.level}</span>
                       <span className={LEVEL_STYLE[l.level] || 'text-g-muted'}>{l.message}</span>
                     </div>

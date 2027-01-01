@@ -43,6 +43,7 @@ export interface Status {
   autoStart: boolean
   relayPort: number
   dataDir: string
+  regionGroups?: string[]
   updateAvailable?: boolean
   latestVersion?: string
 }
@@ -162,6 +163,7 @@ export interface LearningEntry {
 
 export interface LogEntry {
   time: string
+  source?: string
   level: string
   message: string
 }
@@ -193,7 +195,7 @@ export interface PowerResult {
 }
 
 export interface VaneEvent {
-  type: 'traffic' | 'learning' | 'log' | 'mode' | 'power' | 'status' | 'node' | 'override' | 'settings' | 'takeover' | string
+  type: 'traffic' | 'learning' | 'log' | 'mode' | 'power' | 'status' | 'node' | 'override' | 'settings' | 'takeover' | 'notice' | string
   data: any
 }
 

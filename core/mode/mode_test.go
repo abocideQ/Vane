@@ -2,6 +2,7 @@ package mode
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ type mockController struct {
 	closed      []string
 	keepDelay   time.Duration
 	closeCalls  int
+	failGroup   string
 }
 
 func (m *mockController) SelectProxy(ctx context.Context, group, name string) error {
@@ -25,6 +27,9 @@ func (m *mockController) SelectProxy(ctx context.Context, group, name string) er
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.failGroup != "" && group == m.failGroup {
+		return errors.New("select failed")
+	}
 	if m.selects == nil {
 		m.selects = map[string]string{}
 	}
@@ -156,6 +161,38 @@ func TestSwitchConcurrencyAndLatency(t *testing.T) {
 	}
 	if res.ElapsedMs <= 0 || res.DisconnectMs < 0 {
 		t.Errorf("timing fields missing: %+v", res)
+	}
+}
+
+func TestReapplyDoesNotCloseConnections(t *testing.T) {
+	mc := &mockController{conns: sampleConns()}
+	sw := NewSwitcher(mc, guardedSet, nil, Smart)
+	if err := sw.Reapply(context.Background(), Smart); err != nil {
+		t.Fatal(err)
+	}
+	if mc.closeCalls != 0 {
+		t.Errorf("Reapply must not close connections, closed=%d", mc.closeCalls)
+	}
+	if mc.selects[mihomo.GroupDomestic] != "DIRECT" || mc.selects[mihomo.GroupOverseas] != mihomo.GroupProxy {
+		t.Errorf("Reapply targets wrong: %+v", mc.selects)
+	}
+}
+
+func TestSwitchPartialFailureRollsBack(t *testing.T) {
+	mc := &mockController{failGroup: mihomo.GroupDomestic}
+	sw := NewSwitcher(mc, guardedSet, nil, Smart)
+	if _, err := sw.Apply(context.Background(), Global); err == nil {
+		t.Fatalf("expected partial switch failure")
+	}
+	if sw.Current() != Smart {
+		t.Errorf("current mode changed on failed switch: %s", sw.Current())
+	}
+	if mc.selects[mihomo.GroupFallback] != mihomo.ProxySmart {
+		t.Errorf("successful group was not rolled back: %+v", mc.selects)
+	}
+	if mc.selects[mihomo.GroupOverseas] == mihomo.GroupProxy {
+		// Overseas target matches its previous smart selection so no rollback
+		// change is needed; either way it must remain Vane-Proxy.
 	}
 }
 

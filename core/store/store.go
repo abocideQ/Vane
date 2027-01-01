@@ -296,6 +296,34 @@ func (s *Store) DeleteSubscription(id string) error {
 	})
 }
 
+// ErrSubscriptionConflict means a subscription was deleted or updated while a
+// refresh was in flight.
+var ErrSubscriptionConflict = errors.New("subscription changed or deleted")
+
+// SaveSubscriptionIfCurrent updates a subscription only when it still exists
+// and its UpdatedAt matches expected. This prevents stale refreshes from
+// resurrecting deleted subscriptions or overwriting newer data.
+func (s *Store) SaveSubscriptionIfCurrent(v Subscription, expected time.Time) error {
+	if v.ID == "" {
+		return errors.New("subscription id is required")
+	}
+	return s.db.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket(bucketSubs)
+		raw := b.Get([]byte(v.ID))
+		if raw == nil {
+			return ErrSubscriptionConflict
+		}
+		var cur Subscription
+		if err := json.Unmarshal(raw, &cur); err != nil {
+			return err
+		}
+		if !cur.UpdatedAt.Equal(expected) {
+			return ErrSubscriptionConflict
+		}
+		return putJSON(b, v.ID, v)
+	})
+}
+
 // GetScript returns the stored script source ("" if never saved).
 func (s *Store) GetScript() (string, error) {
 	var out string
