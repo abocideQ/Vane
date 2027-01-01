@@ -20,6 +20,24 @@ Vane 是基于官方原版 **mihomo**（原 Clash.Meta）内核的极简、智�
 
 ---
 
+## 界面预览
+
+深色玻璃质感 + 蓝图网格背景，桌面端与移动端自适应；全部界面均由同一套 React 组件驱动（截图为 1440px 桌面宽度）。
+
+| 首页 · 三档模式 / 接管 / 实时速率 | 智能分流与脚本 |
+| :---: | :---: |
+| ![首页](docs/screenshots/home.png) | ![智能分流与脚本](docs/screenshots/smart.png) |
+
+| 节点与订阅 | 隧道守护 |
+| :---: | :---: |
+| ![节点与订阅](docs/screenshots/nodes.png) | ![隧道守护](docs/screenshots/guard.png) |
+
+| 设置与日志 | 移动端首页 |
+| :---: | :---: |
+| ![设置](docs/screenshots/settings.png) | ![移动端首页](docs/screenshots/mobile-home.png) |
+
+---
+
 ## 目录结构
 
 ```text
@@ -211,7 +229,7 @@ go test ./core/platform -run TestWindowsSystemProxyRoundTrip -v
 | **AC-04** 错峰竞速 | 状态机单测全绿；真实 mihomo 中继链路已验证 | 直连快胜 24h、黑洞 `t=stagger` 拉起代理 30m、TCP 拒绝/TLS Alert/TLS EOF 立即切代理 7d、并发竞速与落败连接关闭、锁定后写第 2 层并踢旧连接；服务端真实链路经 mihomo `vane-proxy-relay` 完成 SOCKS5 往返 |
 | **AC-05** JS 沙箱 | 全绿 | 死循环脚本约 50ms `vm.Interrupt` 熔断并降级 AUTO、连续 10 次不泄漏；`require`/`process`/`this.constructor.constructor` 等逃逸全部抛错降级；`ctx`/`utils` 只读；试运行 API 正常 |
 | **AC-06** 订阅与洁净 | 全绿 | 5 类格式（Clash YAML / Base64 / 分享链接 / sing-box JSON / WireGuard conf）解析测试通过；夹带脏 `dns`/`rules`/`UDP 443 REJECT` 的订阅被彻底丢弃；真实 mihomo 加载生成的 `runtime.yaml` 正常启动 |
-| **AC-07** 跨平台/内存/测试 | 单测 `go test -race ./...` 100% 通过 | Windows 桌面实机验证：关闭窗口后 `vane-desktop` 与 `mihomo` 存活、全部 `msedgewebview2` 子进程退出、API 仍可用，工作集回收到约 64MB（桌面 2MB + mihomo 62MB）；按需重建窗口验证通过（重新出现窗口句柄并启动新的 WebView2 宿主进程）；Windows 真实系统代理注册表 + WinInet 写入/恢复往返通过且原值完整还原；Linux 无头版与桌面版（`-tags purego`）交叉编译通过 |
+| **AC-07** 跨平台/内存/测试 | 单测 `go test -race ./...` 100% 通过 | Windows 桌面实机验证：关闭窗口后 `vane-desktop` 与 `mihomo` 存活、全部 `msedgewebview2` 子进程退出、API 仍可用，工作集回收到约 64MB（桌面 2MB + mihomo 62MB）；按需重建窗口验证通过（重新出现窗口句柄并启动新的 WebView2 宿主进程）；Windows 真实系统代理注册表 + WinInet 写入/恢复往返通过且原值完整还原；Linux 无头版与桌面版（`-tags purego`）交叉编译通过；无头 Chrome（CDP）端到端 UI 流程 13/13 通过：模式切换、节点搜索与切换、脚本试运行（正常命中与死循环 50ms 熔断，界面端到端约 95ms）、守护开关、设置脏状态还原、移动端无横向溢出、无未捕获前端异常 |
 
 ---
 

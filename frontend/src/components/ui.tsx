@@ -7,6 +7,7 @@ export function Card({
   children,
   className = '',
   pad = true,
+  eyebrow,
 }: {
   title?: ReactNode
   subtitle?: ReactNode
@@ -14,20 +15,55 @@ export function Card({
   children?: ReactNode
   className?: string
   pad?: boolean
+  eyebrow?: ReactNode
 }) {
   return (
     <section className={`card ${pad ? 'card-pad' : ''} ${className}`}>
-      {(title || right) && (
-        <div className="mb-4 flex items-start justify-between gap-3">
-          <div>
-            {title && <h3 className="text-sm font-semibold tracking-wide text-slate-100">{title}</h3>}
-            {subtitle && <p className="mt-1 text-xs leading-relaxed text-slate-400">{subtitle}</p>}
+      {(title || right || eyebrow) && (
+        <div className="mb-4 flex items-start justify-between gap-4">
+          <div className="min-w-0">
+            {eyebrow && <div className="eyebrow mb-1.5">{eyebrow}</div>}
+            {title && <h3 className="card-title">{title}</h3>}
+            {subtitle && <p className="mt-1.5 text-xs leading-relaxed text-slate-400">{subtitle}</p>}
           </div>
           {right && <div className="shrink-0">{right}</div>}
         </div>
       )}
       {children}
     </section>
+  )
+}
+
+export function Segmented<T extends string>({
+  value,
+  onChange,
+  items,
+  className = '',
+}: {
+  value: T
+  onChange: (v: T) => void
+  items: { key: T; label: ReactNode; icon?: IconName }[]
+  className?: string
+}) {
+  return (
+    <div className={`inline-flex flex-wrap rounded-xl border border-white/[0.07] bg-ink-950/60 p-1 ${className}`}>
+      {items.map((it) => {
+        const active = it.key === value
+        return (
+          <button
+            key={it.key}
+            type="button"
+            onClick={() => onChange(it.key)}
+            className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+              active ? 'bg-sky-400/[0.16] text-sky-100 shadow-[inset_0_0_0_1px_rgba(56,189,248,0.25)]' : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            {it.icon && <Icon name={it.icon} className="h-3.5 w-3.5" />}
+            {it.label}
+          </button>
+        )
+      })}
+    </div>
   )
 }
 
@@ -159,6 +195,12 @@ export type IconName =
   | 'save'
   | 'download'
   | 'clock'
+  | 'arrowRight'
+  | 'chevronDown'
+  | 'copy'
+  | 'filter'
+  | 'info'
+  | 'layers'
 
 const PATHS: Record<IconName, ReactNode> = {
   home: <path d="M3 10.5L12 3l9 7.5V20a1 1 0 01-1 1h-5v-6H9v6H4a1 1 0 01-1-1v-9.5z" />,
@@ -275,6 +317,27 @@ const PATHS: Record<IconName, ReactNode> = {
     <>
       <circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" strokeWidth="1.8" />
       <path d="M12 7v5l3.5 2" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+    </>
+  ),
+  arrowRight: <path d="M5 12h14m-6-6l6 6-6 6" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />,
+  chevronDown: <path d="M6 9l6 6 6-6" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />,
+  copy: (
+    <>
+      <rect x="9" y="9" width="11" height="11" rx="2" fill="none" stroke="currentColor" strokeWidth="1.8" />
+      <path d="M15 9V6a2 2 0 00-2-2H6a2 2 0 00-2 2v7a2 2 0 002 2h3" fill="none" stroke="currentColor" strokeWidth="1.8" />
+    </>
+  ),
+  filter: <path d="M4 5h16l-6 8v5l-4 2v-7L4 5z" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round" />,
+  info: (
+    <>
+      <circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" strokeWidth="1.8" />
+      <path d="M12 11v5m0-8.5v.5" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+    </>
+  ),
+  layers: (
+    <>
+      <path d="M12 3l9 5-9 5-9-5 9-5z" />
+      <path d="M3 13l9 5 9-5M3 17l9 5 9-5" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
     </>
   ),
 }

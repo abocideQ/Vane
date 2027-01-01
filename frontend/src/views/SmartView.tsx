@@ -11,23 +11,62 @@ import {
 import { Badge, Card, EmptyState, Icon, Spinner } from '../components/ui'
 import type { Notify } from '../App'
 
+const DECISION_LABEL: Record<string, string> = {
+  DIRECT: '直连',
+  PROXY: '代理',
+  REJECT: '阻断',
+  FAILED: '失败',
+  AUTO: '自动',
+}
+
 const DECISION_TONE: Record<string, string> = {
   DIRECT: 'green',
   PROXY: 'sky',
   REJECT: 'rose',
   FAILED: 'amber',
+  AUTO: 'slate',
 }
 
 const SOURCE_LABEL: Record<string, string> = {
   override: '永久锁定',
   script: 'JS 脚本',
-  cache: '缓存命中',
+  cache: '学习缓存',
   'dns-pollution': 'DNS 防污染',
   race: '错峰竞速',
   udp: 'UDP 快判',
 }
 
 const TARGET_OPTIONS = ['DIRECT', 'PROXY', 'PROXY:US', 'PROXY:JP', 'PROXY:HK', 'PROXY:SG', 'PROXY:TW', 'PROXY:UK', 'REJECT']
+
+function decisionLabel(d: string): string {
+  if (d.startsWith('PROXY:')) return `${DECISION_LABEL.PROXY} · ${d.slice(6)}`
+  return DECISION_LABEL[d] || d
+}
+
+function friendlyCache(raw: string): string {
+  if (raw.includes('direct-blocked') || raw.includes('dns-pollution')) return '代理缓存 · 7 天'
+  if (raw.includes('stagger-timeout') || raw.includes('direct-failed')) return '回退代理 · 30 分钟'
+  if (raw.includes('direct-ok') || raw.includes('direct-tcp-ok')) return '直连可用 · 24 小时'
+  return raw
+}
+
+function friendlyReason(e: LearningEntry): string {
+  const r = e.reason || ''
+  if (r.startsWith('override:')) {
+    const target = e.decision === 'DIRECT' ? '直连' : e.decision === 'REJECT' ? '阻断' : '代理'
+    return `命中永久锁定规则，直接${target}`
+  }
+  if (r.startsWith('script-degraded:')) return '脚本异常，已自动降级为 AUTO'
+  if (r.startsWith('script:')) return `脚本 onRoute 返回 ${r.slice(7).trim()}`
+  if (r.startsWith('cache:')) return `命中学习缓存：${friendlyCache(r.slice(6).trim())}`
+  if (r.startsWith('dns-pollution')) return 'DNS 返回私有或保留地址，按污染处理并走代理'
+  if (r.startsWith('direct-blocked')) return '直连被阻断（RST / TLS 异常），已立即切换代理'
+  if (r.startsWith('direct-failed')) return '直连未建立有效连接，已自动切换代理'
+  if (r.startsWith('stagger-timeout')) return '直连超时，已并发拉起代理并接管连接'
+  if (r === 'direct-ok') return '直连握手成功，首包重放无额外延迟'
+  if (r === 'direct-tcp-ok') return '直连 TCP 连接成功'
+  return r
+}
 
 export default function SmartView({
   status,
@@ -95,7 +134,7 @@ export default function SmartView({
     setLockBusy(key)
     try {
       await api('/api/overrides', { method: 'POST', body: { host, target } })
-      notify(`已永久锁定 ${host} → ${target}，旧连接已踢断`, 'success')
+      notify(`已永久锁定 ${host} → ${target}，旧连接同步清理`, 'success')
       await Promise.all([loadOverrides(), refresh()])
     } catch (e: any) {
       notify(e?.message || '锁定失败', 'error')
@@ -105,15 +144,22 @@ export default function SmartView({
   }
 
   const addOverride = async () => {
-    const host = ovHost.trim()
+    let host = ovHost.trim()
+    let type: string | undefined
+    if (host.startsWith('=')) {
+      host = host.slice(1).trim()
+      type = 'domain'
+    }
     if (!host) {
-      notify('请输入要锁定的域名或 IP', 'error')
+      notify('请输入要锁定的域名、IP 或 CIDR', 'error')
       return
     }
     if (ovBusy) return
     setOvBusy(true)
     try {
-      await api('/api/overrides', { method: 'POST', body: { host, target: ovTarget } })
+      const body: any = { host, target: ovTarget }
+      if (type) body.type = type
+      await api('/api/overrides', { method: 'POST', body })
       notify(`已永久锁定 ${host} → ${ovTarget}`, 'success')
       setOvHost('')
       await Promise.all([loadOverrides(), refresh()])
@@ -195,73 +241,90 @@ export default function SmartView({
       <div className="grid gap-6 xl:grid-cols-3">
         {/* Learning stream */}
         <Card
-          className="xl:col-span-2"
+          className="min-w-0 xl:col-span-2"
+          eyebrow="Learning Stream"
           title="实时学习流"
-          subtitle="Smart Router 对未命中规则的兜底流量判定：域名、结果、耗时与原因；可一键锁定为永久直连 / 代理并踢断旧连接"
+          subtitle="Smart Router 对未命中规则的流量所做的每一次判定。点击右侧按钮可将域名永久锁定为直连或代理，并立即清理旧连接。"
           right={
-            <div className="flex gap-1.5">
+            <div className="hidden flex-wrap justify-end gap-1.5 sm:flex">
               <Badge tone="green">直连 {decisionCounts.DIRECT}</Badge>
               <Badge tone="sky">代理 {decisionCounts.PROXY}</Badge>
               <Badge tone="rose">阻断 {decisionCounts.REJECT}</Badge>
             </div>
           }
-          pad={false}
         >
           {learning.length === 0 ? (
-            <div className="px-5 pb-5">
-              <EmptyState icon="sparkles" title="还没有学习记录" hint="智能模式下，未命中国内/海外规则且不在永久锁定表中的域名会进入 Smart Router，并实时显示在这里" />
-            </div>
+            <EmptyState
+              icon="sparkles"
+              title="还没有学习记录"
+              hint="在智能模式下，未命中国内 / 海外规则且不在永久锁定表中的域名会进入 Smart Router，并实时显示在这里。"
+            />
           ) : (
-            <div className="max-h-[520px] overflow-auto">
-              <table className="w-full min-w-[820px]">
+            <div className="max-h-[520px] overflow-auto rounded-xl border border-white/[0.06] bg-ink-950/35">
+              <table className="w-full min-w-[620px] table-fixed">
+                <colgroup>
+                  <col className="w-[21%]" />
+                  <col className="w-[11%]" />
+                  <col />
+                  <col className="w-[14%]" />
+                  <col className="w-[20%]" />
+                </colgroup>
                 <thead className="sticky top-0 z-10 bg-ink-900/95 backdrop-blur">
                   <tr className="border-b border-white/[0.06]">
-                    <th className="th">时间</th>
                     <th className="th">域名</th>
                     <th className="th">判定</th>
-                    <th className="th">原因 / 来源</th>
-                    <th className="th">耗时</th>
-                    <th className="th">缓存</th>
+                    <th className="th">来源与原因</th>
+                    <th className="th">耗时 · 缓存</th>
                     <th className="th text-right">一键锁定</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-white/[0.04]">
+                <tbody className="divide-y divide-white/[0.035]">
                   {learning.map((e) => (
-                    <tr key={`${e.id}-${e.time}`} className="hover:bg-white/[0.02]">
-                      <td className="td whitespace-nowrap font-mono text-[11px] text-slate-500">{formatClock(e.time)}</td>
-                      <td className="td">
-                        <div className="font-mono text-xs text-slate-200">{e.host}</div>
-                        {e.port ? <div className="text-[10px] text-slate-600">:{e.port}</div> : null}
+                    <tr key={`${e.id}-${e.time}`} className="transition hover:bg-white/[0.025]">
+                      <td className="td py-3">
+                        <div className="truncate font-mono text-xs font-medium text-slate-100" title={e.host}>
+                          {e.host}
+                        </div>
+                        <div className="mt-0.5 whitespace-nowrap font-mono text-[10px] text-slate-600">
+                          {formatClock(e.time)}
+                          {e.port ? ` · :${e.port}` : ''}
+                        </div>
                       </td>
                       <td className="td">
-                        <Badge tone={DECISION_TONE[e.decision] || 'slate'}>{e.decision}</Badge>
+                        <Badge tone={DECISION_TONE[e.decision] || 'slate'}>{DECISION_LABEL[e.decision] || e.decision}</Badge>
                       </td>
-                      <td className="td max-w-[260px]">
-                        <div className="flex items-center gap-1.5">
+                      <td className="td">
+                        <div className="flex flex-wrap items-center gap-1">
                           <Badge tone="violet">{SOURCE_LABEL[e.source] || e.source}</Badge>
                           {e.group ? <Badge tone="sky">{e.group}</Badge> : null}
                         </div>
                         <div className="mt-1 truncate text-[11px] text-slate-500" title={e.reason}>
-                          {e.reason}
+                          {friendlyReason(e)}
                         </div>
                       </td>
-                      <td className="td whitespace-nowrap font-mono text-xs text-slate-300">{e.elapsedMs.toFixed(0)} ms</td>
                       <td className="td">
-                        {e.cacheTtlSec > 0 ? <Badge tone="slate">{formatTTL(e.cacheTtlSec)}</Badge> : <span className="text-xs text-slate-600">—</span>}
+                        <div className="whitespace-nowrap font-mono text-xs text-slate-300">{e.elapsedMs.toFixed(0)} ms</div>
+                        {e.cacheTtlSec > 0 ? (
+                          <div className="mt-1 text-[10px] text-slate-500">缓存 {formatTTL(e.cacheTtlSec)}</div>
+                        ) : (
+                          <div className="mt-1 text-[10px] text-slate-600">不缓存</div>
+                        )}
                       </td>
                       <td className="td">
-                        <div className="flex justify-end gap-1.5">
+                        <div className="flex justify-end gap-1 whitespace-nowrap">
                           <button
-                            className="btn-ghost btn-sm text-emerald-300"
+                            className="inline-flex items-center gap-1 rounded-lg border border-emerald-400/20 bg-emerald-400/[0.07] px-2 py-1 text-[11px] font-medium text-emerald-200 transition hover:border-emerald-400/40 hover:bg-emerald-400/[0.14] disabled:opacity-50"
                             disabled={!!lockBusy}
+                            title="永久锁定为直连，并清理该域名的旧连接"
                             onClick={() => lock(e.host, 'DIRECT')}
                           >
                             {lockBusy === `${e.host}:DIRECT` ? <Spinner className="h-3 w-3" /> : <Icon name="lock" className="h-3 w-3" />}
                             直连
                           </button>
                           <button
-                            className="btn-ghost btn-sm text-sky-300"
+                            className="inline-flex items-center gap-1 rounded-lg border border-sky-400/20 bg-sky-400/[0.07] px-2 py-1 text-[11px] font-medium text-sky-200 transition hover:border-sky-400/40 hover:bg-sky-400/[0.14] disabled:opacity-50"
                             disabled={!!lockBusy}
+                            title="永久锁定为代理，并清理该域名的旧连接"
                             onClick={() => lock(e.host, 'PROXY')}
                           >
                             {lockBusy === `${e.host}:PROXY` ? <Spinner className="h-3 w-3" /> : <Icon name="lock" className="h-3 w-3" />}
@@ -279,59 +342,88 @@ export default function SmartView({
 
         {/* Permanent overrides */}
         <Card
-          title={`永久锁定表（${overrides.length}）`}
-          subtitle="第 2 层规则，优先级高于三档模式、脚本、缓存与竞速"
+          className="min-w-0"
+          eyebrow="Overrides"
+          title={
+            <span className="flex items-center gap-2">
+              永久锁定表
+              <span className="rounded-md bg-white/[0.06] px-1.5 py-0.5 font-mono text-[11px] text-slate-400">{overrides.length}</span>
+            </span>
+          }
+          subtitle="第二层规则，优先级高于三档模式、脚本、缓存与竞速。"
         >
           <div className="space-y-2">
+            <input
+              className="input"
+              placeholder="域名 / IP / CIDR（以 = 开头为精确匹配）"
+              value={ovHost}
+              onChange={(e) => setOvHost(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') addOverride()
+              }}
+            />
             <div className="flex gap-2">
-              <input
-                className="input flex-1"
-                placeholder="amazon.com / 1.2.3.4 / 10.0.0.0/8"
-                value={ovHost}
-                onChange={(e) => setOvHost(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') addOverride()
-                }}
-              />
-              <select className="input w-28 shrink-0 px-2" value={ovTarget} onChange={(e) => setOvTarget(e.target.value)}>
+              <select className="input min-w-0 flex-1 px-2" value={ovTarget} onChange={(e) => setOvTarget(e.target.value)}>
                 {TARGET_OPTIONS.map((t) => (
                   <option key={t} value={t}>
                     {t}
                   </option>
                 ))}
               </select>
-              <button className="btn-primary shrink-0 px-3" disabled={ovBusy} onClick={addOverride} title="添加永久锁定">
+              <button className="btn-primary shrink-0 px-4" disabled={ovBusy} onClick={addOverride} title="添加永久锁定">
                 {ovBusy ? <Spinner className="h-4 w-4" /> : <Icon name="plus" className="h-4 w-4" />}
+                添加
               </button>
             </div>
+            <p className="text-[11px] leading-relaxed text-slate-500">
+              域名默认按后缀匹配（同时覆盖子域名）；以 <span className="font-mono text-slate-400">=</span> 开头表示精确匹配。
+            </p>
           </div>
+
           <div className="mt-4 space-y-2">
             {overrides.length === 0 ? (
-              <EmptyState icon="lock" title="暂无永久锁定" hint="在上方手动添加，或在左侧学习流中一键锁定域名" />
+              <div className="rounded-xl border border-dashed border-white/10 px-4 py-6 text-center text-xs leading-relaxed text-slate-500">
+                暂无永久锁定
+                <br />
+                在上方手动添加，或在左侧学习流中一键锁定域名
+              </div>
             ) : (
               overrides.map((o) => (
-                <div key={o.host} className="flex items-center justify-between gap-2 rounded-xl border border-white/[0.06] bg-white/[0.02] px-3 py-2">
+                <div key={o.host} className="flex items-center justify-between gap-2 rounded-xl border border-white/[0.06] bg-white/[0.02] px-3 py-2.5 transition hover:border-white/[0.12]">
                   <div className="min-w-0">
-                    <div className="truncate font-mono text-xs text-slate-200">{o.host}</div>
-                    <div className="mt-0.5 flex gap-1">
+                    <div className="truncate font-mono text-xs text-slate-100" title={o.host}>
+                      {o.host}
+                    </div>
+                    <div className="mt-1 flex flex-wrap gap-1">
                       <Badge tone={o.target.includes('DIRECT') ? 'green' : o.target.includes('REJECT') ? 'rose' : 'sky'}>{o.target}</Badge>
-                      {o.type === 'domain' ? <Badge tone="slate">精确</Badge> : <Badge tone="slate">后缀</Badge>}
+                      <Badge tone="slate">{o.type === 'domain' ? '精确' : '后缀'}</Badge>
                     </div>
                   </div>
-                  <button className="btn-ghost btn-sm text-rose-300" disabled={delBusy === o.host} onClick={() => removeOverride(o.host)}>
+                  <button
+                    className="btn-ghost btn-sm px-2 text-slate-400 hover:text-rose-300"
+                    disabled={delBusy === o.host}
+                    onClick={() => removeOverride(o.host)}
+                    title="移除锁定"
+                  >
                     {delBusy === o.host ? <Spinner className="h-3 w-3" /> : <Icon name="trash" className="h-3.5 w-3.5" />}
                   </button>
                 </div>
               ))
             )}
           </div>
-          <div className="mt-4 rounded-xl border border-white/[0.05] bg-ink-950/40 p-3 text-[11px] leading-relaxed text-slate-500">
-            <div className="mb-1 font-medium text-slate-400">决策管线顺序</div>
-            1. 永久锁定表 → 2. JS 脚本 onRoute(ctx)（50ms 熔断）→ 3. 分级学习缓存 → 4. DNS 防污染快判 + 300ms 错峰竞速
-            <div className="mt-2 grid grid-cols-3 gap-1 text-center">
-              <div className="rounded-lg bg-emerald-500/[0.08] px-1 py-1 text-emerald-300/80">直连胜出 24h</div>
-              <div className="rounded-lg bg-rose-500/[0.08] px-1 py-1 text-rose-300/80">明确阻断 7d</div>
-              <div className="rounded-lg bg-amber-500/[0.08] px-1 py-1 text-amber-300/80">仅超时 30m</div>
+
+          <div className="mt-4 rounded-xl border border-white/[0.05] bg-ink-950/45 p-3.5">
+            <div className="eyebrow mb-2">决策管线</div>
+            <ol className="space-y-1.5 text-[11px] leading-relaxed text-slate-400">
+              <li className="flex gap-2"><span className="text-sky-300/80">①</span> 永久锁定表</li>
+              <li className="flex gap-2"><span className="text-sky-300/80">②</span> JS 脚本 onRoute(ctx)，50ms 硬熔断</li>
+              <li className="flex gap-2"><span className="text-sky-300/80">③</span> 分级学习缓存</li>
+              <li className="flex gap-2"><span className="text-sky-300/80">④</span> DNS 防污染快判 + 错峰竞速</li>
+            </ol>
+            <div className="mt-3 grid grid-cols-3 gap-1.5 text-center text-[10px]">
+              <div className="rounded-lg border border-emerald-400/10 bg-emerald-400/[0.06] px-1 py-1.5 text-emerald-200/85">直连胜出 24h</div>
+              <div className="rounded-lg border border-rose-400/10 bg-rose-400/[0.06] px-1 py-1.5 text-rose-200/85">明确阻断 7d</div>
+              <div className="rounded-lg border border-amber-400/10 bg-amber-400/[0.06] px-1 py-1.5 text-amber-200/85">仅超时 30m</div>
             </div>
           </div>
         </Card>
@@ -339,10 +431,11 @@ export default function SmartView({
 
       {/* JS Script editor */}
       <Card
-        title="JS 脚本钩子 · onRoute(ctx)"
-        subtitle="goja 纯 Go 沙箱：无文件系统、无网络、无环境变量、无命令执行；每次调用独立计时器，超过 50ms 触发 vm.Interrupt 硬熔断并自动降级为 AUTO"
+        eyebrow="Script Hook"
+        title="JS 路由钩子 · onRoute(ctx)"
+        subtitle="基于 goja 的纯 Go 沙箱，不暴露文件、网络与环境变量。每次调用独立计时，超过 50ms 立即中断并自动降级为 AUTO。"
         right={
-          <div className="flex gap-2">
+          <div className="flex flex-wrap justify-end gap-1.5">
             {dirty && <Badge tone="amber">未保存</Badge>}
             {compileError ? <Badge tone="rose">语法错误</Badge> : <Badge tone="green">已编译</Badge>}
           </div>
@@ -354,16 +447,20 @@ export default function SmartView({
           </div>
         ) : (
           <div className="grid gap-5 lg:grid-cols-5">
-            <div className="lg:col-span-3">
-              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-                <div className="text-xs text-slate-500">
-                  合法返回值：<span className="font-mono text-slate-300">"DIRECT" | "PROXY" | "PROXY:&lt;分组&gt;" | "REJECT" | "AUTO"</span>
+            <div className="min-w-0 lg:col-span-3">
+              <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                <div className="text-[11px] text-slate-500">
+                  合法返回值：<span className="font-mono text-slate-300">"DIRECT"</span> ·{' '}
+                  <span className="font-mono text-slate-300">"PROXY"</span> ·{' '}
+                  <span className="font-mono text-slate-300">"PROXY:US"</span> ·{' '}
+                  <span className="font-mono text-slate-300">"REJECT"</span> ·{' '}
+                  <span className="font-mono text-slate-300">"AUTO"</span>
                 </div>
-                <div className="flex gap-2">
+                <div className="flex items-center gap-2">
                   <button className="btn-ghost btn-sm" onClick={() => setSource(template)} title="恢复默认注释模板">
-                    恢复模板
+                    <Icon name="refresh" className="h-3.5 w-3.5" /> 恢复模板
                   </button>
-                  <button className="btn-primary btn-sm" disabled={saving} onClick={saveScript}>
+                  <button className="btn-primary btn-sm" disabled={saving || !dirty} onClick={saveScript}>
                     {saving ? <Spinner className="h-3.5 w-3.5" /> : <Icon name="save" className="h-3.5 w-3.5" />}
                     保存脚本
                   </button>
@@ -373,29 +470,59 @@ export default function SmartView({
                 spellCheck={false}
                 value={source}
                 onChange={(e) => setSource(e.target.value)}
-                className="input h-[340px] resize-y font-mono text-xs leading-relaxed"
+                className="input h-[350px] resize-y rounded-xl border-white/[0.08] bg-[#05080f]/80 p-4 font-mono text-[12.5px] leading-6 shadow-inner focus:border-sky-400/60"
               />
               {compileError && (
-                <div className="mt-2 rounded-xl border border-rose-500/25 bg-rose-500/[0.07] px-3 py-2 font-mono text-[11px] leading-relaxed text-rose-300">
+                <div className="mt-2.5 rounded-xl border border-rose-500/25 bg-rose-500/[0.07] px-3.5 py-2.5 font-mono text-[11px] leading-relaxed text-rose-200/90">
                   {compileError}
                 </div>
               )}
               <div className="mt-3 grid grid-cols-2 gap-2 text-[11px] text-slate-500 sm:grid-cols-4">
-                <div className="rounded-lg bg-white/[0.03] px-2 py-1.5"><span className="text-slate-300">ctx.host</span> 目标域名/IP</div>
-                <div className="rounded-lg bg-white/[0.03] px-2 py-1.5"><span className="text-slate-300">ctx.port</span> 端口</div>
-                <div className="rounded-lg bg-white/[0.03] px-2 py-1.5"><span className="text-slate-300">ctx.protocol</span> tcp/udp</div>
-                <div className="rounded-lg bg-white/[0.03] px-2 py-1.5"><span className="text-slate-300">ctx.geoip</span> 国家代码</div>
-                <div className="rounded-lg bg-white/[0.03] px-2 py-1.5"><span className="text-slate-300">ctx.process</span> 来源进程</div>
-                <div className="rounded-lg bg-white/[0.03] px-2 py-1.5"><span className="text-slate-300">ctx.ip</span> 解析后 IP</div>
-                <div className="rounded-lg bg-white/[0.03] px-2 py-1.5 sm:col-span-2"><span className="text-slate-300">utils.matchDomain / isPrivateIP</span> 只读工具</div>
+                <div className="rounded-lg border border-white/[0.05] bg-white/[0.02] px-2.5 py-2">
+                  <span className="font-mono text-slate-300">ctx.host</span>
+                  <div className="mt-0.5 text-[10px] text-slate-500">目标域名 / IP</div>
+                </div>
+                <div className="rounded-lg border border-white/[0.05] bg-white/[0.02] px-2.5 py-2">
+                  <span className="font-mono text-slate-300">ctx.port</span>
+                  <div className="mt-0.5 text-[10px] text-slate-500">目标端口</div>
+                </div>
+                <div className="rounded-lg border border-white/[0.05] bg-white/[0.02] px-2.5 py-2">
+                  <span className="font-mono text-slate-300">ctx.protocol</span>
+                  <div className="mt-0.5 text-[10px] text-slate-500">tcp / udp</div>
+                </div>
+                <div className="rounded-lg border border-white/[0.05] bg-white/[0.02] px-2.5 py-2">
+                  <span className="font-mono text-slate-300">ctx.geoip</span>
+                  <div className="mt-0.5 text-[10px] text-slate-500">国家 / 地区代码</div>
+                </div>
+                <div className="rounded-lg border border-white/[0.05] bg-white/[0.02] px-2.5 py-2">
+                  <span className="font-mono text-slate-300">ctx.process</span>
+                  <div className="mt-0.5 text-[10px] text-slate-500">来源进程（若可用）</div>
+                </div>
+                <div className="rounded-lg border border-white/[0.05] bg-white/[0.02] px-2.5 py-2">
+                  <span className="font-mono text-slate-300">ctx.ip</span>
+                  <div className="mt-0.5 text-[10px] text-slate-500">解析后的 IP</div>
+                </div>
+                <div className="rounded-lg border border-white/[0.05] bg-white/[0.02] px-2.5 py-2 sm:col-span-2">
+                  <span className="font-mono text-slate-300">utils.matchDomain / isPrivateIP</span>
+                  <div className="mt-0.5 text-[10px] text-slate-500">只读辅助函数</div>
+                </div>
               </div>
             </div>
 
             <div className="lg:col-span-2">
-              <div className="rounded-2xl border border-white/[0.06] bg-ink-950/50 p-4">
-                <div className="text-sm font-semibold text-slate-100">试运行</div>
-                <p className="mt-1 text-[11px] leading-relaxed text-slate-500">使用当前编辑器中的脚本立即执行一次，不会保存，也不会影响正在运行的连接。</p>
-                <div className="mt-3 space-y-3">
+              <div className="rounded-2xl border border-white/[0.06] bg-ink-950/50 p-4 md:p-5">
+                <div className="flex items-center gap-2">
+                  <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-sky-400/10 text-sky-300">
+                    <Icon name="play" className="h-3.5 w-3.5" />
+                  </span>
+                  <div>
+                    <div className="text-sm font-semibold text-slate-100">试运行</div>
+                  </div>
+                </div>
+                <p className="mt-2 text-[11px] leading-relaxed text-slate-500">
+                  使用当前编辑器中的脚本立即执行一次判定，不会保存，也不会影响正在运行的连接。
+                </p>
+                <div className="mt-4 space-y-3">
                   <div>
                     <label className="label">目标域名 / IP</label>
                     <input className="input font-mono text-xs" value={testHost} onChange={(e) => setTestHost(e.target.value)} placeholder="www.amazon.com" />
@@ -413,8 +540,8 @@ export default function SmartView({
                       </select>
                     </div>
                     <div>
-                      <label className="label">ctx.ip（可选）</label>
-                      <input className="input font-mono text-xs" value={testIP} onChange={(e) => setTestIP(e.target.value)} placeholder="1.2.3.4" />
+                      <label className="label">解析 IP</label>
+                      <input className="input font-mono text-xs" value={testIP} onChange={(e) => setTestIP(e.target.value)} placeholder="可选" />
                     </div>
                   </div>
                   <button className="btn-primary w-full" disabled={testing} onClick={runTest}>
@@ -424,24 +551,30 @@ export default function SmartView({
                 </div>
 
                 {testResult && (
-                  <div className="mt-4 space-y-2 rounded-xl border border-white/[0.07] bg-white/[0.02] p-3">
+                  <div className="mt-4 space-y-2.5 rounded-xl border border-white/[0.07] bg-white/[0.025] p-3.5">
                     <div className="flex items-center justify-between">
                       <span className="text-xs text-slate-500">返回结果</span>
-                      <Badge tone={testResult.decision === 'DIRECT' ? 'green' : testResult.decision === 'PROXY' || testResult.decision.startsWith('PROXY:') ? 'sky' : testResult.decision === 'REJECT' ? 'rose' : 'amber'}>
-                        {testResult.decision}
-                      </Badge>
+                      <Badge tone={DECISION_TONE[testResult.decision.split(':')[0]] || 'amber'}>{decisionLabel(testResult.decision)}</Badge>
                     </div>
                     <div className="flex items-center justify-between text-xs">
                       <span className="text-slate-500">耗时</span>
-                      <span className={`font-mono ${testResult.elapsedMs > 50 ? 'text-amber-300' : 'text-slate-300'}`}>{testResult.elapsedMs.toFixed(2)} ms</span>
+                      <span className={`font-mono ${testResult.elapsedMs > 50 ? 'text-amber-300' : 'text-slate-300'}`}>
+                        {testResult.elapsedMs.toFixed(2)} ms
+                      </span>
                     </div>
                     {testResult.raw && testResult.raw !== testResult.decision && (
-                      <div className="text-[11px] text-slate-500">原始返回：<span className="font-mono">{testResult.raw}</span></div>
+                      <div className="text-[11px] text-slate-500">
+                        原始返回：<span className="font-mono">{testResult.raw}</span>
+                      </div>
                     )}
                     {testResult.degraded && (
-                      <div className={`rounded-lg px-2.5 py-2 text-[11px] leading-relaxed ${testResult.timedOut ? 'bg-amber-500/10 text-amber-200' : 'bg-rose-500/10 text-rose-200'}`}>
-                        {testResult.timedOut ? '⏱ 超过 50ms 硬熔断，已自动降级为 AUTO' : '⚠ 已自动降级为 AUTO'}
-                        {testResult.error ? <div className="mt-1 font-mono text-[10px] opacity-80">{testResult.error}</div> : null}
+                      <div
+                        className={`rounded-lg px-2.5 py-2 text-[11px] leading-relaxed ${
+                          testResult.timedOut ? 'bg-amber-500/10 text-amber-200' : 'bg-rose-500/10 text-rose-200'
+                        }`}
+                      >
+                        {testResult.timedOut ? '超过 50ms 硬熔断，已自动降级为 AUTO' : '执行异常，已自动降级为 AUTO'}
+                        {testResult.error ? <div className="mt-1 break-all font-mono text-[10px] opacity-80">{testResult.error}</div> : null}
                       </div>
                     )}
                   </div>

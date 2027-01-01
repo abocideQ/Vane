@@ -22,11 +22,17 @@ import (
 const DefaultTimeout = 50 * time.Millisecond
 
 // DefaultScript is the commented template shown in the UI script editor.
-const DefaultScript = `// Vane Smart Router 脚本钩子（ES5.1，每次调用硬超时 50ms）
-// 返回: "DIRECT" | "PROXY" | "PROXY:<分组，如 US>" | "REJECT" | "AUTO"
-// 任何异常、超时或非法返回值都会自动降级为 "AUTO"，不会阻塞连接。
+const DefaultScript = `// Vane 智能分流脚本 · 每次调用超过 50ms 会被强制中断并自动降级为 AUTO
+// 可用返回："DIRECT" 直连 | "PROXY" 代理 | "PROXY:US" 指定地区组 | "REJECT" 阻断 | "AUTO" 交给自动竞速
+// ctx: { host, port, protocol, process, ip, geoip }
+// utils: utils.matchDomain(host, suffix) · utils.isPrivateIP(ip)
 function onRoute(ctx) {
-  // 示例: if (ctx.host.endsWith("amazon.com")) return "PROXY";
+  // 示例：amazon.com 及其子域名走代理
+  // if (utils.matchDomain(ctx.host, "amazon.com")) return "PROXY";
+
+  // 示例：局域网 IP 直接连接
+  // if (utils.isPrivateIP(ctx.ip)) return "DIRECT";
+
   return "AUTO";
 }
 `

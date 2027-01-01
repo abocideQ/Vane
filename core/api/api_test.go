@@ -588,6 +588,28 @@ func winProcOrLin(winProc, linProc string) string {
 	return linProc
 }
 
+func TestTakeoverTunRequiresPrivilege(t *testing.T) {
+	fp := newFakePlatform()
+	fp.tunReady = false
+	app := newTestApp(t, fp)
+	ctx := context.Background()
+	err := app.SetTakeover(ctx, store.TakeoverTun)
+	if err == nil || !strings.Contains(err.Error(), "fake-tun-not-ready") {
+		t.Fatalf("expected privilege error, got %v", err)
+	}
+	st := app.Status(ctx)
+	if st.Takeover != store.TakeoverPortOnly {
+		t.Errorf("takeover should remain port_only, got %s", st.Takeover)
+	}
+	cfgBytes, err := os.ReadFile(app.runtimePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(cfgBytes), "\ntun:\n") {
+		t.Errorf("tun section must not be enabled without privilege")
+	}
+}
+
 func TestWebSocketBroadcast(t *testing.T) {
 	app := newTestApp(t, newFakePlatform())
 	srv := NewServer(app, nil)

@@ -3,10 +3,10 @@ import { api, formatTime, GuardPreset, GuardView as GuardData, ProcessInfo, Stat
 import { Badge, Card, EmptyState, Icon, IconName, Modal, Spinner, Toggle } from '../components/ui'
 import type { Notify } from '../App'
 
-const CATEGORIES: { key: string; title: string; hint: string; icon: IconName; tone: string }[] = [
-  { key: 'tunnel', title: '内网穿透', hint: 'Cloudflare Tunnel / FRP / ngrok / bore / rathole / chisel', icon: 'globe', tone: 'sky' },
-  { key: 'mesh', title: '虚拟组网', hint: 'Tailscale / ZeroTier / WireGuard / EasyTier / tinc', icon: 'nodes', tone: 'violet' },
-  { key: 'remote', title: '远程与同步', hint: 'RustDesk / Syncthing / OpenSSH Server', icon: 'terminal', tone: 'green' },
+const CATEGORIES: { key: string; title: string; hint: string; icon: IconName }[] = [
+  { key: 'tunnel', title: '内网穿透', hint: 'Cloudflare Tunnel · FRP · ngrok · bore · rathole · chisel', icon: 'globe' },
+  { key: 'mesh', title: '虚拟组网', hint: 'Tailscale · ZeroTier · WireGuard · EasyTier · tinc', icon: 'nodes' },
+  { key: 'remote', title: '远程与同步', hint: 'RustDesk · Syncthing · OpenSSH Server', icon: 'terminal' },
 ]
 
 export default function GuardView({
@@ -23,6 +23,7 @@ export default function GuardView({
   const [busyPreset, setBusyPreset] = useState<string | null>(null)
   const [removing, setRemoving] = useState<string | null>(null)
   const [pickerOpen, setPickerOpen] = useState(false)
+  const [showAllProcs, setShowAllProcs] = useState(false)
 
   const load = async () => {
     try {
@@ -89,89 +90,149 @@ export default function GuardView({
   }
 
   const enabledCount = data.presets.filter((p) => p.enabled).length
+  const totalActive = enabledCount + data.customs.length
   const osKey = status.platform === 'windows' ? 'windows' : 'linux'
+  const visibleProcs = showAllProcs ? data.processes : data.processes.slice(0, 10)
 
   return (
     <div className="space-y-6">
       {/* Summary */}
-      <div className="grid gap-4 md:grid-cols-4">
-        <Card className="md:col-span-2">
-          <div className="flex items-center gap-4">
-            <div className={`flex h-14 w-14 items-center justify-center rounded-2xl ${enabledCount + data.customs.length > 0 ? 'bg-emerald-500/15 text-emerald-300' : 'bg-amber-500/15 text-amber-300'}`}>
-              <Icon name="shield" className="h-7 w-7" />
+      <div className="grid gap-4 lg:grid-cols-4">
+        <div className="card card-pad relative overflow-hidden lg:col-span-2">
+          <div
+            className={`pointer-events-none absolute -right-16 -top-20 h-56 w-56 rounded-full blur-3xl ${
+              totalActive > 0 ? 'bg-emerald-400/10' : 'bg-amber-400/10'
+            }`}
+          />
+          <div className="relative flex items-start gap-4">
+            <div
+              className={`flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl ${
+                totalActive > 0
+                  ? 'bg-gradient-to-br from-emerald-400/25 to-teal-400/10 text-emerald-200'
+                  : 'bg-amber-400/15 text-amber-200'
+              }`}
+            >
+              <Icon name="shield" className="h-6 w-6" />
             </div>
-            <div>
+            <div className="min-w-0">
               <div className="flex items-center gap-2">
-                <span className={`h-2.5 w-2.5 rounded-full ${enabledCount + data.customs.length > 0 ? 'bg-emerald-400 pulse-dot' : 'bg-amber-400'}`} />
-                <span className="text-base font-semibold text-white">
-                  {enabledCount + data.customs.length > 0 ? '隧道守护生效中' : '尚未启用任何守护'}
-                </span>
+                <span className={`h-2 w-2 rounded-full ${totalActive > 0 ? 'bg-emerald-400 pulse-dot' : 'bg-amber-400'}`} />
+                <h3 className="text-base font-semibold tracking-tight text-white">
+                  {totalActive > 0 ? '隧道守护生效中' : '尚未启用任何守护'}
+                </h3>
               </div>
-              <p className="mt-1 text-xs leading-relaxed text-slate-400">
-                所有已启用守护进程在 TUN / 全局代理下始终置顶 <span className="font-mono text-slate-300">PROCESS-NAME,…,DIRECT</span>，
-                其域名合并进 <span className="font-mono text-slate-300">fake-ip-filter</span>，网段合并进 TUN 路由排除表，切模式时永不断连。
+              <p className="mt-1.5 text-xs leading-relaxed text-slate-400">
+                已启用的守护进程在任何模式下都保持直连，域名跳过 Fake-IP，网段不进入 TUN 路由；切换模式时连接不会被中断。
               </p>
+              <div className="mt-3 flex flex-wrap gap-1.5">
+                {['进程直连', '跳过 Fake-IP', '不进入 TUN 路由', '切模式不断连'].map((t) => (
+                  <span key={t} className="rounded-md border border-emerald-400/15 bg-emerald-400/[0.06] px-2 py-0.5 text-[10px] text-emerald-200/85">
+                    {t}
+                  </span>
+                ))}
+              </div>
             </div>
           </div>
-        </Card>
+        </div>
+
         <Card>
-          <div className="text-xs text-slate-500">已启用预设 / 自定义</div>
-          <div className="mt-1 flex items-baseline gap-2">
-            <span className="text-2xl font-semibold text-white">{enabledCount}</span>
+          <div className="eyebrow mb-2">启用数量</div>
+          <div className="flex items-baseline gap-2">
+            <span className="text-3xl font-semibold tracking-tight text-white">{enabledCount}</span>
             <span className="text-sm text-slate-500">/ {data.presets.length} 预设</span>
-            <span className="text-sm text-slate-500">· {data.customs.length} 自定义</span>
           </div>
-          <div className="mt-2 text-[11px] text-slate-500">第 1 层放行进程：{data.processes.length} 个</div>
+          <div className="mt-2 text-[11px] text-slate-500">
+            另有 <span className="text-slate-300">{data.customs.length}</span> 个自定义守护 · 第一层放行{' '}
+            <span className="text-slate-300">{data.processes.length}</span> 个进程
+          </div>
         </Card>
+
         <Card>
-          <div className="text-xs text-slate-500">合并后的过滤规模</div>
-          <div className="mt-1 text-2xl font-semibold text-white">{data.fakeIpFilter.length}</div>
-          <div className="text-[11px] text-slate-500">fake-ip-filter 条目</div>
-          <div className="mt-1 text-[11px] text-slate-500">{data.routeExcludeCIDRs.length} 条 TUN 路由排除网段</div>
+          <div className="eyebrow mb-2">过滤规则</div>
+          <div className="flex items-baseline gap-2">
+            <span className="text-3xl font-semibold tracking-tight text-white">{data.fakeIpFilter.length}</span>
+            <span className="text-sm text-slate-500">条 Fake-IP 白名单</span>
+          </div>
+          <div className="mt-2 text-[11px] text-slate-500">
+            <span className="text-slate-300">{data.routeExcludeCIDRs.length}</span> 条 TUN 路由排除网段
+          </div>
         </Card>
       </div>
 
       {data.processes.length > 0 && (
-        <Card title="当前第一层放行进程" subtitle="来自已启用预设与自定义规则（当前平台）">
+        <Card
+          eyebrow="Layer 1 Allowlist"
+          title="当前第一层放行进程"
+          subtitle="来自已启用的预设与自定义规则（当前平台）"
+          right={<Badge tone="green">{data.processes.length} 个进程</Badge>}
+        >
           <div className="flex flex-wrap gap-1.5">
-            {data.processes.map((p) => (
-              <span key={p} className="rounded-lg border border-emerald-500/15 bg-emerald-500/[0.07] px-2 py-1 font-mono text-[11px] text-emerald-200/90">
+            {visibleProcs.map((p) => (
+              <span key={p} className="chip border-emerald-400/15 bg-emerald-400/[0.06] text-emerald-200/85">
                 {p}
               </span>
             ))}
           </div>
+          {data.processes.length > 10 && (
+            <button
+              onClick={() => setShowAllProcs((v) => !v)}
+              className="mt-3 inline-flex items-center gap-1 text-[11px] font-medium text-sky-300 hover:text-sky-200"
+            >
+              {showAllProcs ? '收起' : `展开全部 ${data.processes.length} 个进程`}
+              <Icon name="chevronDown" className={`h-3 w-3 transition-transform ${showAllProcs ? 'rotate-180' : ''}`} />
+            </button>
+          )}
         </Card>
       )}
 
-      {/* Presets by category */}
+      {/* Preset categories */}
       {CATEGORIES.map((cat) => {
         const list = data.presets.filter((p) => p.category === cat.key)
         if (list.length === 0) return null
+        const enabledInCat = list.filter((p) => p.enabled).length
         return (
-          <Card key={cat.key} title={cat.title} subtitle={cat.hint}>
+          <Card
+            key={cat.key}
+            title={
+              <span className="flex items-center gap-2">
+                <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-white/[0.05] text-slate-300">
+                  <Icon name={cat.icon} className="h-4 w-4" />
+                </span>
+                {cat.title}
+              </span>
+            }
+            subtitle={cat.hint}
+            right={
+              <Badge tone={enabledInCat > 0 ? 'green' : 'slate'}>
+                {enabledInCat} / {list.length} 已启用
+              </Badge>
+            }
+          >
             <div className="grid gap-3 lg:grid-cols-2">
               {list.map((p) => (
                 <div
                   key={p.id}
-                  className={`rounded-2xl border p-4 transition ${
-                    p.enabled ? 'border-emerald-500/20 bg-emerald-500/[0.04]' : 'border-white/[0.06] bg-white/[0.015]'
+                  className={`group rounded-2xl border p-4 transition ${
+                    p.enabled
+                      ? 'border-emerald-400/20 bg-gradient-to-br from-emerald-400/[0.055] via-transparent to-transparent'
+                      : 'border-white/[0.06] bg-white/[0.012] hover:border-white/[0.12]'
                   }`}
                 >
                   <div className="flex items-start justify-between gap-3">
                     <div className="min-w-0">
                       <div className="flex items-center gap-2">
+                        <span className={`h-1.5 w-1.5 rounded-full ${p.enabled ? 'bg-emerald-400' : 'bg-slate-600'}`} />
                         <span className={`text-sm font-semibold ${p.enabled ? 'text-white' : 'text-slate-400'}`}>{p.name}</span>
-                        {p.enabled && <Badge tone="green">守护中</Badge>}
                       </div>
-                      <div className="mt-1.5 flex flex-wrap gap-1">
+                      <div className="mt-2 flex flex-wrap gap-1">
                         {(p.processes[osKey] || []).map((proc) => (
-                          <span key={proc} className="rounded-md bg-white/[0.05] px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
+                          <span key={proc} className="chip">
                             {proc}
                           </span>
                         ))}
                       </div>
                     </div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex shrink-0 items-center gap-2">
                       {busyPreset === p.id && <Spinner className="h-4 w-4 text-sky-300" />}
                       <Toggle checked={p.enabled} disabled={busyPreset === p.id} onChange={() => togglePreset(p)} />
                     </div>
@@ -179,7 +240,7 @@ export default function GuardView({
                   {p.fakeIpBypassDomains.length > 0 && (
                     <div className="mt-2.5 flex flex-wrap gap-1">
                       {p.fakeIpBypassDomains.map((d) => (
-                        <span key={d} className="rounded-md bg-sky-500/[0.08] px-1.5 py-0.5 font-mono text-[10px] text-sky-300/80">
+                        <span key={d} className="rounded-md bg-sky-400/[0.07] px-1.5 py-0.5 font-mono text-[10px] text-sky-300/75">
                           {d}
                         </span>
                       ))}
@@ -194,8 +255,13 @@ export default function GuardView({
 
       {/* Custom guards */}
       <Card
-        title={`自定义守护（${data.customs.length}）`}
-        subtitle="把任意运行中的进程加入第一层守护：适合自建隧道、改名的穿透工具、私有同步服务"
+        eyebrow="Custom"
+        title={
+          <span className="flex items-center gap-2">
+            自定义守护 <span className="rounded-md bg-white/[0.06] px-1.5 py-0.5 font-mono text-[11px] text-slate-400">{data.customs.length}</span>
+          </span>
+        }
+        subtitle="把任意运行中的进程加入第一层守护，适合自建隧道、改名的穿透工具和私有同步服务。"
         right={
           <button className="btn-primary btn-sm" onClick={() => setPickerOpen(true)}>
             <Icon name="plus" className="h-3.5 w-3.5" /> 从运行中进程添加
@@ -203,29 +269,51 @@ export default function GuardView({
         }
       >
         {data.customs.length === 0 ? (
-          <EmptyState icon="shield" title="暂无自定义守护" hint="点击右上角「从运行中进程添加」，搜索并勾选需要保护的进程" />
+          <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-white/10 bg-white/[0.012] px-4 py-9 text-center">
+            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-white/[0.04] text-slate-500">
+              <Icon name="shield" className="h-5 w-5" />
+            </div>
+            <p className="mt-3 text-sm text-slate-300">还没有自定义守护</p>
+            <p className="mt-1 max-w-sm text-xs leading-relaxed text-slate-500">
+              如果某个进程不在预设列表中，可以直接从运行中的进程里挑选并设为守护。
+            </p>
+            <button className="btn-ghost btn-sm mt-4" onClick={() => setPickerOpen(true)}>
+              <Icon name="plus" className="h-3.5 w-3.5" /> 选择进程
+            </button>
+          </div>
         ) : (
           <div className="space-y-2.5">
             {data.customs.map((c) => (
-              <div key={c.id} className="flex items-center justify-between gap-3 rounded-xl border border-white/[0.06] bg-white/[0.02] px-4 py-3">
+              <div
+                key={c.id}
+                className="flex items-center justify-between gap-3 rounded-xl border border-white/[0.06] bg-white/[0.02] px-4 py-3 transition hover:border-white/[0.12]"
+              >
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="font-mono text-sm text-emerald-200">{c.processName}</span>
                     {c.name !== c.processName && <span className="text-xs text-slate-400">{c.name}</span>}
-                    <span className="text-[10px] text-slate-600">{formatTime(c.createdAt)}</span>
+                    <span className="text-[10px] text-slate-600">添加于 {formatTime(c.createdAt)}</span>
                   </div>
                   {(c.fakeIpBypassDomains.length > 0 || c.excludeCIDRs.length > 0) && (
-                    <div className="mt-1 flex flex-wrap gap-1">
+                    <div className="mt-1.5 flex flex-wrap gap-1">
                       {c.fakeIpBypassDomains.map((d) => (
-                        <span key={d} className="rounded-md bg-sky-500/[0.08] px-1.5 py-0.5 font-mono text-[10px] text-sky-300/80">{d}</span>
+                        <span key={d} className="rounded-md bg-sky-400/[0.07] px-1.5 py-0.5 font-mono text-[10px] text-sky-300/80">
+                          {d}
+                        </span>
                       ))}
                       {c.excludeCIDRs.map((d) => (
-                        <span key={d} className="rounded-md bg-violet-500/[0.1] px-1.5 py-0.5 font-mono text-[10px] text-violet-300/80">{d}</span>
+                        <span key={d} className="rounded-md bg-violet-400/10 px-1.5 py-0.5 font-mono text-[10px] text-violet-300/85">
+                          {d}
+                        </span>
                       ))}
                     </div>
                   )}
                 </div>
-                <button className="btn-danger btn-sm shrink-0" disabled={removing === c.id} onClick={() => removeCustom(c.id, c.processName)}>
+                <button
+                  className="btn-danger btn-sm shrink-0"
+                  disabled={removing === c.id}
+                  onClick={() => removeCustom(c.id, c.processName)}
+                >
                   {removing === c.id ? <Spinner className="h-3.5 w-3.5" /> : <Icon name="trash" className="h-3.5 w-3.5" />}
                   移除
                 </button>
@@ -328,7 +416,7 @@ function ProcessPickerModal({
     <Modal open={open} title="从运行中进程添加守护" onClose={onClose} wide>
       <div className="space-y-4">
         <div>
-          <label className="label">搜索进程（按名称 / 路径）</label>
+          <label className="label">搜索进程（名称或路径）</label>
           <div className="relative">
             <Icon name="search" className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-500" />
             <input
@@ -359,10 +447,10 @@ function ProcessPickerModal({
                     onClick={() => {
                       if (p.isGuarded) return
                       setSelected(p)
-                      if (!name.trim()) setName(p.name)
+                      if (!name.trim() || name === selected?.name) setName(p.name)
                     }}
                     className={`flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left transition ${
-                      active ? 'bg-sky-500/15' : p.isGuarded ? 'cursor-default opacity-60' : 'hover:bg-white/[0.04]'
+                      active ? 'bg-sky-400/[0.12]' : p.isGuarded ? 'cursor-default opacity-55' : 'hover:bg-white/[0.04]'
                     }`}
                   >
                     <div className="min-w-0">
@@ -385,9 +473,10 @@ function ProcessPickerModal({
         </div>
 
         {selected && (
-          <div className="space-y-3 rounded-2xl border border-sky-500/20 bg-sky-500/[0.04] p-4">
-            <div className="text-xs text-sky-200">
-              已选择进程：<span className="font-mono font-semibold">{selected.name}</span>
+          <div className="space-y-3 rounded-2xl border border-sky-400/20 bg-sky-400/[0.04] p-4">
+            <div className="flex items-center gap-2 text-xs text-sky-100">
+              <Icon name="check" className="h-3.5 w-3.5 text-sky-300" />
+              已选择：<span className="font-mono font-semibold">{selected.name}</span>
             </div>
             <div>
               <label className="label">显示名称（可选）</label>
@@ -395,16 +484,26 @@ function ProcessPickerModal({
             </div>
             <div className="grid gap-3 md:grid-cols-2">
               <div>
-                <label className="label">附加 Fake-IP 排除域名（可选，逗号分隔）</label>
-                <input className="input font-mono text-xs" placeholder="+.my-tunnel.com, +.example.org" value={domains} onChange={(e) => setDomains(e.target.value)} />
+                <label className="label">附加 Fake-IP 排除域名（可选）</label>
+                <input
+                  className="input font-mono text-xs"
+                  placeholder="+.my-tunnel.com, +.example.org"
+                  value={domains}
+                  onChange={(e) => setDomains(e.target.value)}
+                />
               </div>
               <div>
-                <label className="label">附加排除网段 CIDR（可选，逗号分隔）</label>
-                <input className="input font-mono text-xs" placeholder="10.20.0.0/16, 192.168.100.0/24" value={cidrs} onChange={(e) => setCidrs(e.target.value)} />
+                <label className="label">附加排除网段 CIDR（可选）</label>
+                <input
+                  className="input font-mono text-xs"
+                  placeholder="10.20.0.0/16, 192.168.100.0/24"
+                  value={cidrs}
+                  onChange={(e) => setCidrs(e.target.value)}
+                />
               </div>
             </div>
             <p className="text-[11px] leading-relaxed text-slate-500">
-              添加后立即写入本机持久化并热更新 mihomo：该进程立刻享受第 1 层最高优先级直连、域名不走 Fake-IP、网段不进入 TUN 路由；三档模式切换时其连接不会被踢断。
+              添加后立即写入本机并热更新 mihomo，该进程马上享受第一层直连、Fake-IP 绕过与路由排除保护。
             </p>
           </div>
         )}
