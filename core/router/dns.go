@@ -80,9 +80,54 @@ func NewSmartResolver(direct platform.DialFunc, dohClient *http.Client) *SmartRe
 	}
 }
 
+// knownPoisonNets lists IP ranges frequently observed in GFW DNS poisoning
+// responses (classic fake A records and well-known spoofed social-network
+// ranges). They are only used as a heuristic for domestic DNS answers.
+var knownPoisonNets = func() []*net.IPNet {
+	cidrs := []string{
+		// classic individual poisoning artifacts reported over the years
+		"46.82.174.68/32", "59.24.3.173/32", "78.16.49.15/32", "93.46.8.89/32",
+		"203.98.7.65/32", "243.185.187.39/32", "8.7.198.45/32", "37.61.54.158/32",
+		"159.106.121.75/32", "4.36.66.178/32", "55.17.234.1/32", "202.181.7.85/32",
+		// spoofed Facebook / Twitter ranges commonly returned for blocked domains
+		"31.13.64.0/18", "66.220.149.0/20", "69.63.176.0/20", "69.171.224.0/19",
+		"74.119.76.0/22", "199.16.156.0/22",
+	}
+	var nets []*net.IPNet
+	for _, c := range cidrs {
+		_, n, err := net.ParseCIDR(c)
+		if err == nil {
+			nets = append(nets, n)
+		}
+	}
+	return nets
+}()
+
+// IsKnownPoisonIP reports whether ip matches a known DNS poisoning IP/range.
+func IsKnownPoisonIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	ip4 := ip.To4()
+	if ip4 == nil {
+		return false
+	}
+	for _, n := range knownPoisonNets {
+		if n.Contains(ip4) {
+			return true
+		}
+	}
+	return false
+}
+
+func isBadDNSAnswer(ip net.IP) bool {
+	return script.IsPrivateIP(ip) || IsKnownPoisonIP(ip)
+}
+
 // classifyIPs separates public answers from poisoned/private ones. It reports
 // poisoned=true when DNS returned answers and every single one is private,
-// reserved, loopback, unspecified or otherwise a known blackhole.
+// reserved, loopback, unspecified, a known blackhole or matches a known
+// DNS-poisoning range.
 func classifyIPs(ips []net.IP) (public []net.IP, poisoned bool) {
 	if len(ips) == 0 {
 		return nil, false
@@ -100,7 +145,7 @@ func classifyIPs(ips []net.IP) (public []net.IP, poisoned bool) {
 		}
 		seen[key] = true
 		total++
-		if script.IsPrivateIP(ip) {
+		if isBadDNSAnswer(ip) {
 			bad++
 			continue
 		}
@@ -127,6 +172,12 @@ func (r *SmartResolver) dohTimeout() time.Duration {
 }
 
 // Resolve implements the DNS fast-judgment step.
+//
+// Normal domestic answers are returned immediately without touching DoH, so
+// ordinary domestic lookups never consume proxy DoH traffic. Trusted DoH (via
+// the proxy channel) is only queried when the domestic DNS fails or returns no
+// usable answer. Known-bad answers (private/reserved or known poisoning ranges)
+// short-circuit to PROXY without any DoH round-trip.
 func (r *SmartResolver) Resolve(ctx context.Context, host string) DNSAnswer {
 	h := strings.TrimSpace(strings.Trim(host, "[]"))
 	if h == "" {
@@ -136,31 +187,19 @@ func (r *SmartResolver) Resolve(ctx context.Context, host string) DNSAnswer {
 		return DNSAnswer{IPs: []net.IP{ip}, From: "literal"}
 	}
 
-	dohCtx, cancelDoH := context.WithTimeout(ctx, r.dohTimeout())
-	defer cancelDoH()
-	dohCh := make(chan []net.IP, 1)
-	if r.DoHClient != nil && len(r.DoHURLs) > 0 {
-		go func() {
-			ips, err := r.queryDoH(dohCtx, h)
-			if err != nil {
-				dohCh <- nil
-				return
-			}
-			dohCh <- ips
-		}()
-	} else {
-		dohCh <- nil
-	}
-
 	domCtx, cancelDom := context.WithTimeout(ctx, r.domesticTimeout())
 	ips, derr := r.queryDomestic(domCtx, h)
 	cancelDom()
 	public, poisoned := classifyIPs(ips)
 	if poisoned {
+		reason := "domestic DNS returned private/reserved address"
+		if len(ips) > 0 && !script.IsPrivateIP(ips[0]) {
+			reason = "domestic DNS returned known poisoning address"
+		}
 		return DNSAnswer{
 			IPs:      ips,
 			Poisoned: true,
-			Reason:   "domestic DNS returned private/reserved address",
+			Reason:   reason,
 			From:     "domestic",
 		}
 	}
@@ -169,20 +208,25 @@ func (r *SmartResolver) Resolve(ctx context.Context, host string) DNSAnswer {
 	}
 
 	// Domestic DNS failed or returned nothing usable: fall back to trusted DoH.
-	select {
-	case dips := <-dohCh:
-		dpublic, dpoison := classifyIPs(dips)
-		if len(dpublic) > 0 {
-			return DNSAnswer{IPs: dpublic, From: "doh"}
-		}
-		if dpoison {
-			return DNSAnswer{IPs: dips, Poisoned: true, Reason: "DoH returned private/reserved address", From: "doh"}
-		}
-	case <-dohCtx.Done():
-	}
 	reason := "domestic DNS returned no answer"
 	if derr != nil {
 		reason = "domestic DNS failed: " + derr.Error()
+	}
+	if r.DoHClient == nil || len(r.DoHURLs) == 0 {
+		return DNSAnswer{Reason: reason}
+	}
+	dohCtx, cancelDoH := context.WithTimeout(ctx, r.dohTimeout())
+	defer cancelDoH()
+	dips, dohErr := r.queryDoH(dohCtx, h)
+	dpublic, dpoison := classifyIPs(dips)
+	if len(dpublic) > 0 {
+		return DNSAnswer{IPs: dpublic, From: "doh"}
+	}
+	if dpoison {
+		return DNSAnswer{IPs: dips, Poisoned: true, Reason: "DoH returned private/reserved address", From: "doh"}
+	}
+	if dohErr != nil {
+		reason += "; DoH failed: " + dohErr.Error()
 	}
 	return DNSAnswer{Reason: reason}
 }

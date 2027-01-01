@@ -6,12 +6,23 @@ import (
 	"io"
 	"net"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"vane/core/script"
 	"vane/core/store"
 )
+
+type countingResolver struct {
+	inner Resolver
+	calls atomic.Int32
+}
+
+func (c *countingResolver) Resolve(ctx context.Context, host string) DNSAnswer {
+	c.calls.Add(1)
+	return c.inner.Resolve(ctx, host)
+}
 
 func startEchoServer(t *testing.T) (string, func()) {
 	t.Helper()
@@ -251,6 +262,97 @@ func TestCacheEntryRootDomainFallback(t *testing.T) {
 	}
 	if e := findEntry(srv.Learning(5), "www.example.org", "cache"); e == nil {
 		t.Errorf("expected cache hit via eTLD+1")
+	}
+}
+
+func TestServerLoopbackShortCircuitsDirectWithoutLearning(t *testing.T) {
+	echoAddr, stopEcho := startEchoServer(t)
+	defer stopEcho()
+	st, err := store.Open(filepath.Join(t.TempDir(), "router.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	// Even a script that would return PROXY and an override targeting PROXY
+	// must not affect localhost / loopback IPs.
+	eng := script.NewEngine(`function onRoute(ctx) { return "PROXY"; }`)
+	srv := startTestRouter(t, Config{
+		Cache:  st,
+		Script: eng,
+		Overrides: func() []store.Override {
+			return []store.Override{{Host: "localhost", Target: "PROXY"}, {Host: "127.0.0.1", Target: "REJECT"}}
+		},
+		DirectDial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, network, echoAddr)
+		},
+	})
+	for _, host := range []string{"localhost", "127.0.0.1", "127.0.0.2", "::1"} {
+		if err := socksRoundTrip(t, srv.Addr(), host, 80, "loopback-"+host); err != nil {
+			t.Errorf("loopback host %s should be forwarded DIRECT: %v", host, err)
+		}
+	}
+	if entries := srv.Learning(50); len(entries) != 0 {
+		t.Errorf("loopback traffic must not appear in learning stream, got %+v", entries)
+	}
+	if list, _ := st.CacheList(); len(list) != 0 {
+		t.Errorf("loopback traffic must not write learning cache, got %+v", list)
+	}
+}
+
+func TestScriptContextGetsResolvedIPAndGeoIP(t *testing.T) {
+	echoAddr, stopEcho := startEchoServer(t)
+	defer stopEcho()
+	st, err := store.Open(filepath.Join(t.TempDir(), "router.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	base := &MemResolver{Table: map[string]DNSAnswer{
+		"geo.test": {IPs: []net.IP{net.ParseIP("1.2.3.4")}, From: "domestic"},
+	}}
+	res := &countingResolver{inner: base}
+	// ctx.process is intentionally removed (not a dead field); ctx.ip and
+	// ctx.geoip must be real values. Return AUTO on success so the race path
+	// also runs and proves the pre-resolved DNS answer is reused (calls == 1).
+	eng := script.NewEngine(`function onRoute(ctx) {
+		if (typeof ctx.process !== "undefined") return "REJECT";
+		if (ctx.host === "geo.test" && ctx.ip === "1.2.3.4" && ctx.geoip === "US") return "AUTO";
+		return "REJECT";
+	}`)
+	srv := startTestRouter(t, Config{
+		Cache:    st,
+		Script:   eng,
+		Resolver: res,
+		GeoIPLookup: func(ip string) string {
+			if ip == "1.2.3.4" {
+				return "US"
+			}
+			return ""
+		},
+		DirectDial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, network, echoAddr)
+		},
+	})
+	if err := socksRoundTrip(t, srv.Addr(), "geo.test", 80, "geo-ip-ok"); err != nil {
+		t.Fatalf("script with ctx.ip/ctx.geoip should allow DIRECT/AUTO path: %v", err)
+	}
+	entries := srv.Learning(10)
+	e := findEntry(entries, "geo.test", "race")
+	if e == nil || e.Decision != "DIRECT" {
+		t.Fatalf("expected race DIRECT entry after script AUTO, got %+v", entries)
+	}
+	if c := res.calls.Load(); c != 1 {
+		t.Errorf("DNS answer should be resolved once and reused by the race step, calls=%d", c)
+	}
+}
+
+func TestGeoIPResolverNilSafe(t *testing.T) {
+	var g *GeoIPResolver
+	if g.LookupString("1.1.1.1") != "" || g.Lookup(net.ParseIP("1.1.1.1")) != "" || g.Close() != nil {
+		t.Errorf("nil GeoIPResolver must be safe")
+	}
+	if OpenGeoIP("") != nil || OpenGeoIP(filepath.Join(t.TempDir(), "missing.mmdb")) != nil {
+		t.Errorf("missing mmdb should return nil without panic")
 	}
 }
 

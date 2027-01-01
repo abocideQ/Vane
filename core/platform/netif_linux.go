@@ -5,12 +5,16 @@ package platform
 import (
 	"context"
 	"errors"
+	"log"
 	"net"
 	"os"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
+
+var soMarkWarnOnce sync.Once
 
 func defaultRoutingMark() int { return 6666 }
 
@@ -86,6 +90,15 @@ func NewDirectDialFunc(mark int) DialFunc {
 					serr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_MARK, mark)
 				}); err != nil {
 					return err
+				}
+				if serr != nil && IsSOmarkPermissionError(serr) {
+					// Unprivileged processes cannot set SO_MARK. Degrade gracefully:
+					// the layer-1 PROCESS-NAME rule (vane-daemon / vane-desktop)
+					// already prevents Smart Router traffic from looping through TUN.
+					soMarkWarnOnce.Do(func() {
+						log.Printf("[vane] SO_MARK 不可用（%v），已降级为进程白名单防回环", serr)
+					})
+					return nil
 				}
 				return serr
 			},

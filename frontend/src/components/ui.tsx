@@ -46,7 +46,7 @@ export function Segmented<T extends string>({
   className?: string
 }) {
   return (
-    <div className={`inline-flex flex-wrap rounded-xl border border-white/[0.07] bg-ink-950/60 p-1 ${className}`}>
+    <div className={`inline-flex flex-wrap gap-1 rounded-full bg-g-bg p-1 ${className}`}>
       {items.map((it) => {
         const active = it.key === value
         return (
@@ -54,8 +54,8 @@ export function Segmented<T extends string>({
             key={it.key}
             type="button"
             onClick={() => onChange(it.key)}
-            className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
-              active ? 'bg-sky-400/[0.16] text-sky-100 shadow-[inset_0_0_0_1px_rgba(56,189,248,0.25)]' : 'text-slate-400 hover:text-slate-200'
+            className={`flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors ${
+              active ? 'bg-g-surface2 text-g-accent' : 'text-g-muted hover:text-g-text'
             }`}
           >
             {it.icon && <Icon name={it.icon} className="h-3.5 w-3.5" />}
@@ -84,7 +84,7 @@ export function Toggle({
       disabled={disabled}
       onClick={() => onChange(!checked)}
       className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors duration-200
-        ${checked ? 'bg-sky-500' : 'bg-slate-700'} ${disabled ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'}`}
+        ${checked ? 'bg-g-accent' : 'bg-[#3c4043]'} ${disabled ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'}`}
     >
       <span
         className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform duration-200
@@ -95,12 +95,12 @@ export function Toggle({
 }
 
 const TONES: Record<string, string> = {
-  green: 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/20',
-  sky: 'bg-sky-500/15 text-sky-300 border border-sky-500/20',
-  amber: 'bg-amber-500/15 text-amber-300 border border-amber-500/20',
-  rose: 'bg-rose-500/15 text-rose-300 border border-rose-500/20',
-  slate: 'bg-slate-500/15 text-slate-300 border border-slate-500/20',
-  violet: 'bg-violet-500/15 text-violet-300 border border-violet-500/20',
+  green: 'bg-g-green/10 text-g-green',
+  sky: 'bg-g-accent/15 text-g-accent',
+  amber: 'bg-g-amber/10 text-g-amber',
+  rose: 'bg-g-red/10 text-g-red',
+  slate: 'bg-white/[0.06] text-g-muted',
+  violet: 'bg-g-accent/10 text-g-accent',
 }
 
 export function Badge({ tone = 'slate', children }: { tone?: keyof typeof TONES | string; children: ReactNode }) {
@@ -140,17 +140,17 @@ export function Modal({
   if (!open) return null
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-      <div className="absolute inset-0 bg-black/65 backdrop-blur-sm" onClick={onClose} />
+      <div className="absolute inset-0 bg-black/60 backdrop-blur-sm" onClick={onClose} />
       <div
         className={`card relative z-10 flex max-h-[86vh] w-full flex-col overflow-hidden ${wide ? 'max-w-3xl' : 'max-w-lg'}`}
       >
-        <div className="flex items-center justify-between border-b border-white/[0.06] px-5 py-4">
-          <h3 className="text-base font-semibold text-slate-100">{title}</h3>
-          <button onClick={onClose} className="rounded-lg p-1.5 text-slate-400 hover:bg-white/10 hover:text-white">
+        <div className="flex items-center justify-between px-6 py-4">
+          <h3 className="text-base font-medium text-g-text">{title}</h3>
+          <button onClick={onClose} className="rounded-full p-2 text-g-muted hover:bg-g-surface2 hover:text-g-text">
             <Icon name="x" className="h-4 w-4" />
           </button>
         </div>
-        <div className="overflow-y-auto p-5">{children}</div>
+        <div className="overflow-y-auto px-6 pb-6">{children}</div>
       </div>
     </div>
   )
@@ -159,11 +159,11 @@ export function Modal({
 export function EmptyState({ icon = 'inbox', title, hint }: { icon?: IconName; title: string; hint?: string }) {
   return (
     <div className="flex flex-col items-center justify-center gap-2 py-10 text-center">
-      <div className="rounded-2xl bg-white/[0.04] p-3 text-slate-500">
+      <div className="rounded-2xl bg-g-surface2 p-3 text-g-muted">
         <Icon name={icon} className="h-6 w-6" />
       </div>
-      <div className="text-sm text-slate-300">{title}</div>
-      {hint && <div className="max-w-sm text-xs text-slate-500">{hint}</div>}
+      <div className="text-sm text-g-text">{title}</div>
+      {hint && <div className="max-w-sm text-xs leading-relaxed text-g-muted">{hint}</div>}
     </div>
   )
 }

@@ -231,36 +231,68 @@ func Race(ctx context.Context, opt RaceOptions) RaceOutcome {
 		}
 	}
 
+	// closeAttemptConn closes a completed attempt's connection. Loser cleanup
+	// is explicit: once runAttempt returns, its context.AfterFunc hook has been
+	// unregistered, so cancelling the loser context alone would NOT close an
+	// already-returned (buffered) connection.
+	closeAttemptConn := func(r attemptResult) {
+		if r.conn != nil {
+			_ = r.conn.Close()
+		}
+	}
+	// drainLoser cancels a still-running attempt and reaps its eventual result,
+	// closing any connection it returned so no socket/FD can leak.
+	drainLoser := func(ch chan attemptResult, cancel context.CancelFunc) {
+		cancel()
+		go func() {
+			select {
+			case r := <-ch:
+				closeAttemptConn(r)
+			case <-time.After(5 * time.Second):
+			}
+		}()
+	}
+
 	for {
 		// --- decision phase ---
 		if directDone && proxyDone {
 			if dRes.ok && pRes.ok {
 				if !pRes.at.Before(dRes.at) {
 					cancelProxy()
+					closeAttemptConn(pRes)
 					return finish("direct", dRes, false)
 				}
 				cancelDirect()
+				closeAttemptConn(dRes)
 				return finish("proxy", pRes, dRes.hard)
 			}
 			if dRes.ok {
 				cancelProxy()
+				closeAttemptConn(pRes)
 				return finish("direct", dRes, false)
 			}
 			if pRes.ok {
 				cancelDirect()
+				closeAttemptConn(dRes)
 				return finish("proxy", pRes, dRes.hard)
 			}
+			closeAttemptConn(dRes)
+			closeAttemptConn(pRes)
 			return fail()
 		}
 		if directDone && dRes.ok {
 			// Direct already completed with a valid handshake before the proxy
 			// completed (or before it was even started): direct wins.
-			cancelProxy()
+			if proxyStarted {
+				drainLoser(proxyCh, cancelProxy)
+			} else {
+				cancelProxy()
+			}
 			return finish("direct", dRes, false)
 		}
 		if proxyStarted && proxyDone && pRes.ok && !directDone {
 			// Proxy completed while direct is still pending: proxy wins.
-			cancelDirect()
+			drainLoser(directCh, cancelDirect)
 			return finish("proxy", pRes, false)
 		}
 		if directDone && !dRes.ok && !proxyStarted {
@@ -269,6 +301,8 @@ func Race(ctx context.Context, opt RaceOptions) RaceOutcome {
 			startProxy()
 		}
 		if directDone && !dRes.ok && proxyDone && !pRes.ok {
+			closeAttemptConn(dRes)
+			closeAttemptConn(pRes)
 			return fail()
 		}
 		// Proxy failed but direct is still running: keep waiting for direct.
@@ -304,6 +338,20 @@ func Race(ctx context.Context, opt RaceOptions) RaceOutcome {
 				startProxy()
 			}
 		case <-raceCtx.Done():
+			// Reap any buffered or already-returned connections before leaving.
+			for _, ch := range []chan attemptResult{directCh, proxyCh} {
+				select {
+				case r := <-ch:
+					closeAttemptConn(r)
+				default:
+				}
+			}
+			if directDone {
+				closeAttemptConn(dRes)
+			}
+			if proxyDone {
+				closeAttemptConn(pRes)
+			}
 			isTLS, sni := firstMeta()
 			return RaceOutcome{SNI: sni, IsTLS: isTLS, Elapsed: time.Since(start), Err: raceCtx.Err()}
 		}

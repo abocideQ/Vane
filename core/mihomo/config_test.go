@@ -122,6 +122,15 @@ func TestConfigCoreInvariants(t *testing.T) {
 	if rules[len(rules)-1] != "MATCH,Vane-Fallback" {
 		t.Errorf("last rule must be MATCH,Vane-Fallback: %s", rules[len(rules)-1])
 	}
+	for _, want := range []string{"DOMAIN,localhost,DIRECT", "DOMAIN-SUFFIX,local,DIRECT", "IP-CIDR6,::1/128,DIRECT,no-resolve"} {
+		if !slices.Contains(rules, want) {
+			t.Errorf("layer-1 loopback/local rule missing: %s", want)
+		}
+	}
+	// localhost/local rules must sit in layer 1, before user locked rules and business rules.
+	if idx("DOMAIN,localhost,DIRECT") >= idx("DOMAIN-SUFFIX,amazon.com,US") {
+		t.Errorf("localhost rule must be before user locked rules")
+	}
 	if !slices.Contains(rules, "GEOSITE,cn,Vane-Domestic") ||
 		!slices.Contains(rules, "GEOIP,CN,Vane-Domestic,no-resolve") ||
 		!slices.Contains(rules, "GEOSITE,geolocation-!cn,Vane-Overseas") {
@@ -171,6 +180,22 @@ func TestConfigTunAndDNS(t *testing.T) {
 		if !slices.Contains(filter, want) {
 			t.Errorf("fake-ip-filter missing %s: %v", want, filter)
 		}
+	}
+	fallback := toStrings(dns["fallback"])
+	if len(fallback) == 0 {
+		t.Errorf("dns.fallback encrypted DNS list missing")
+	}
+	for _, f := range fallback {
+		if !strings.HasPrefix(f, "https://") && !strings.HasPrefix(f, "tls://") && !strings.HasPrefix(f, "quic://") {
+			t.Errorf("dns.fallback must be encrypted (DoH/DoT/DoQ), got %q", f)
+		}
+	}
+	ff, ok := dns["fallback-filter"].(map[string]any)
+	if !ok {
+		t.Fatalf("dns.fallback-filter missing: %v", dns["fallback-filter"])
+	}
+	if ff["geoip"] != true || ff["geoip-code"] != "CN" {
+		t.Errorf("dns.fallback-filter must be geoip:true, geoip-code:CN, got %+v", ff)
 	}
 
 	// tun disabled -> section omitted

@@ -4,7 +4,9 @@ package platform
 
 import (
 	"context"
+	"errors"
 	"net"
+	"syscall"
 )
 
 // AbsentMarker is stored in SystemProxyState.Raw when a value did not exist
@@ -29,6 +31,16 @@ type InterfaceInfo struct {
 
 // DialFunc matches net.Dialer.DialContext.
 type DialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
+
+// IsSOmarkPermissionError reports whether err is EPERM/EACCES, which happens
+// on Linux when an unprivileged process sets SO_MARK. In that case Vane
+// degrades gracefully and relies on the layer-1 PROCESS-NAME rule for anti-loop.
+func IsSOmarkPermissionError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES)
+}
 
 // Platform is the cross-platform abstraction implemented separately for
 // Windows and Linux.

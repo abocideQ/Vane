@@ -24,7 +24,7 @@ const DefaultTimeout = 50 * time.Millisecond
 // DefaultScript is the commented template shown in the UI script editor.
 const DefaultScript = `// Vane 智能分流脚本 · 每次调用超过 50ms 会被强制中断并自动降级为 AUTO
 // 可用返回："DIRECT" 直连 | "PROXY" 代理 | "PROXY:US" 指定地区组 | "REJECT" 阻断 | "AUTO" 交给自动竞速
-// ctx: { host, port, protocol, process, ip, geoip }
+// ctx: { host, port, protocol, ip, geoip }
 // utils: utils.matchDomain(host, suffix) · utils.isPrivateIP(ip)
 function onRoute(ctx) {
   // 示例：amazon.com 及其子域名走代理
@@ -33,16 +33,21 @@ function onRoute(ctx) {
   // 示例：局域网 IP 直接连接
   // if (utils.isPrivateIP(ctx.ip)) return "DIRECT";
 
+  // 示例：按解析 IP 的国家/地区分流（geoip 来自内置 Country.mmdb）
+  // if (ctx.geoip === "CN") return "DIRECT";
+
   return "AUTO";
 }
 `
 
 // RouteContext is the read-only ctx object passed to onRoute.
+// Note: the source process name is intentionally not exposed because the
+// mihomo -> Smart Router SOCKS5 handshake does not carry reliable process
+// identity; advertising an always-empty ctx.process would be misleading.
 type RouteContext struct {
 	Host     string `json:"host"`
 	Port     int    `json:"port"`
 	Protocol string `json:"protocol"`
-	Process  string `json:"process"`
 	IP       string `json:"ip"`
 	GeoIP    string `json:"geoip"`
 }
@@ -214,7 +219,6 @@ func evalProgram(prog *goja.Program, input RouteContext, timeout time.Duration) 
 	defRO(ctxObj, "host", input.Host)
 	defRO(ctxObj, "port", input.Port)
 	defRO(ctxObj, "protocol", input.Protocol)
-	defRO(ctxObj, "process", input.Process)
 	defRO(ctxObj, "ip", input.IP)
 	defRO(ctxObj, "geoip", input.GeoIP)
 

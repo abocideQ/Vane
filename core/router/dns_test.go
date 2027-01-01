@@ -57,6 +57,62 @@ func TestClassifyIPs(t *testing.T) {
 	if pub, poisoned := classifyIPs(ips("fc00::1", "fe80::1", "::1")); len(pub) != 0 || !poisoned {
 		t.Errorf("reserved v6 should be poisoned: pub=%v poisoned=%v", pub, poisoned)
 	}
+	// Known GFW poisoning artifacts / spoofed ranges must be classified as poisoned.
+	for _, bad := range []string{"31.13.64.10", "46.82.174.68", "243.185.187.39", "199.16.156.5"} {
+		if pub, poisoned := classifyIPs(ips(bad)); !poisoned || len(pub) != 0 {
+			t.Errorf("%s should be recognized as known poisoned IP: pub=%v poisoned=%v", bad, pub, poisoned)
+		}
+	}
+	if !IsKnownPoisonIP(net.ParseIP("46.82.174.68")) || IsKnownPoisonIP(net.ParseIP("93.184.216.34")) {
+		t.Errorf("IsKnownPoisonIP mismatch")
+	}
+}
+
+func TestSmartResolverNoDoHForCleanDomestic(t *testing.T) {
+	addr, stop := startTestDNSServer(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		hdr := dns.RR_Header{Name: r.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}
+		q := strings.ToLower(r.Question[0].Name)
+		switch q {
+		case "clean.test.":
+			m.Answer = append(m.Answer, &dns.A{Hdr: hdr, A: net.IPv4(93, 184, 216, 34)})
+		case "spoof.test.":
+			m.Answer = append(m.Answer, &dns.A{Hdr: hdr, A: net.IPv4(31, 13, 64, 10)})
+		default:
+			m.Rcode = dns.RcodeNameError
+		}
+		_ = w.WriteMsg(m)
+	})
+	defer stop()
+
+	dohHits := 0
+	doh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		dohHits++
+		_ = json.NewEncoder(w).Encode(map[string]any{"Status": 0, "Answer": []map[string]any{{"type": 1, "data": "8.8.8.8"}}})
+	}))
+	defer doh.Close()
+
+	direct := (&net.Dialer{Timeout: time.Second}).DialContext
+	r := NewSmartResolver(direct, doh.Client())
+	r.DomesticServers = []string{addr}
+	r.DoHURLs = []string{doh.URL + "/dns-query"}
+	r.DomesticTimeout = 600 * time.Millisecond
+
+	ans := r.Resolve(context.Background(), "clean.test")
+	if ans.Poisoned || ans.From != "domestic" || len(ans.IPs) != 1 {
+		t.Fatalf("clean domestic answer wrong: %+v", ans)
+	}
+	if dohHits != 0 {
+		t.Errorf("clean domestic resolution must not spend DoH proxy traffic, hits=%d", dohHits)
+	}
+	ans = r.Resolve(context.Background(), "spoof.test")
+	if !ans.Poisoned || ans.From != "domestic" {
+		t.Errorf("spoofed public IP must be detected as poisoned: %+v", ans)
+	}
+	if dohHits != 0 {
+		t.Errorf("known poisoning answer should short-circuit without DoH, hits=%d", dohHits)
+	}
 }
 
 func TestSmartResolverDomesticPoisonAndClean(t *testing.T) {

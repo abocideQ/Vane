@@ -167,8 +167,11 @@ export class ApiError extends Error {
 declare global {
   interface Window {
     __VANE_API_BASE__?: string
+    __VANE_TOKEN__?: string
   }
 }
+
+declare const __VANE_DEV_TOKEN__: string | undefined
 
 // The Wails desktop shell injects window.__VANE_API_BASE__ pointing at the
 // loopback API server; the headless daemon serves the UI and API same-origin.
@@ -181,14 +184,27 @@ export function apiURL(path: string): string {
   return `${apiBase()}${path}`
 }
 
+// Per-process API token injected into index.html by vane-daemon / Wails.
+// In Vite dev mode an explicit VANE_API_TOKEN may be compiled in as a fallback.
+export function apiToken(): string {
+  const injected = (typeof window !== 'undefined' && window.__VANE_TOKEN__) || ''
+  if (injected) return injected
+  return typeof __VANE_DEV_TOKEN__ !== 'undefined' ? __VANE_DEV_TOKEN__ || '' : ''
+}
+
+export function authHeaders(): Record<string, string> {
+  const token = apiToken()
+  return token ? { 'X-Vane-Token': token } : {}
+}
+
 export async function api<T = any>(
   path: string,
   opts: { method?: string; body?: any } = {},
 ): Promise<T> {
   const method = opts.method ?? (opts.body !== undefined ? 'POST' : 'GET')
-  const init: RequestInit = { method }
+  const init: RequestInit = { method, headers: { ...authHeaders() } }
   if (opts.body !== undefined) {
-    init.headers = { 'Content-Type': 'application/json' }
+    ;(init.headers as Record<string, string>)['Content-Type'] = 'application/json'
     init.body = JSON.stringify(opts.body)
   }
   let res: Response
@@ -216,13 +232,33 @@ export async function api<T = any>(
 
 export function wsURL(): string {
   const base = apiBase()
+  let url: string
   if (base) {
     const u = new URL(base)
     const proto = u.protocol === 'https:' ? 'wss:' : 'ws:'
-    return `${proto}//${u.host}/api/ws`
+    url = `${proto}//${u.host}/api/ws`
+  } else {
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
+    url = `${proto}//${location.host}/api/ws`
   }
-  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
-  return `${proto}//${location.host}/api/ws`
+  const token = apiToken()
+  return token ? `${url}?token=${encodeURIComponent(token)}` : url
+}
+
+// apiDownload fetches an authenticated endpoint with the token header and
+// triggers a browser download (used for log export).
+export async function apiDownload(path: string, filename: string): Promise<void> {
+  const res = await fetch(apiURL(path), { headers: { ...authHeaders() } })
+  if (!res.ok) throw new ApiError(`下载失败 (${res.status})`, res.status)
+  const blob = await res.blob()
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  window.setTimeout(() => URL.revokeObjectURL(url), 2000)
 }
 
 export function formatBytes(n: number | undefined | null, perSec = false): string {

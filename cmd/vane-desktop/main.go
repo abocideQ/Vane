@@ -81,20 +81,29 @@ func main() {
 		logger.Fatalf("start local API: %v", err)
 	}
 	apiAddr := apiServer.Addr()
+	core.AddShutdownHook(func(ctx context.Context) {
+		_ = apiServer.Shutdown(ctx)
+	})
 
 	d := &desktop{core: core, apiServer: apiServer, apiAddr: apiAddr}
 
+	winOptions := application.WindowsOptions{
+		// Closing the main window destroys its WebView but keeps the tray
+		// resident. The app only exits from the tray "退出 Vane" menu item.
+		DisableQuitOnLastWindowClosed: true,
+	}
+	// Optional WebView2 remote debugging hook for real-desktop E2E verification:
+	//   VANE_WEBVIEW_DEBUG_PORT=9333 vane-desktop.exe
+	if port := strings.TrimSpace(os.Getenv("VANE_WEBVIEW_DEBUG_PORT")); port != "" {
+		winOptions.AdditionalBrowserArgs = []string{"--remote-debugging-port=" + port}
+	}
 	d.app = application.New(application.Options{
 		Name:        "Vane",
 		Description: "极简 · 智能 · 零打断代理客户端",
 		Icon:        assets.IconPNG,
-		Windows: application.WindowsOptions{
-			// Closing the main window destroys its WebView but keeps the tray
-			// resident. The app only exits from the tray "退出 Vane" menu item.
-			DisableQuitOnLastWindowClosed: true,
-		},
+		Windows:     winOptions,
 		Assets: application.AssetOptions{
-			Handler: desktopAssetHandler(apiAddr),
+			Handler: desktopAssetHandler(apiAddr, core.APIToken()),
 		},
 		OnShutdown: func() {
 			d.cleanup()
@@ -131,7 +140,7 @@ func main() {
 
 // desktopAssetHandler serves the embedded frontend and injects the loopback API
 // base URL into index.html so the same UI code works in desktop and daemon.
-func desktopAssetHandler(apiAddr string) http.Handler {
+func desktopAssetHandler(apiAddr, apiToken string) http.Handler {
 	dist := frontend.DistFS()
 	fileServer := http.FileServer(http.FS(dist))
 	inject := []byte("<script>window.__VANE_API_BASE__=" + strconv.Quote("http://"+apiAddr) + ";</script>")
@@ -142,6 +151,8 @@ func desktopAssetHandler(apiAddr string) http.Handler {
 			http.NotFound(w, r)
 			return
 		}
+		// Inject the per-process API token and the loopback API base URL.
+		data = api.InjectTokenIntoHTML(data, apiToken)
 		if bytes.Contains(data, []byte("<head>")) {
 			data = bytes.Replace(data, []byte("<head>"), append([]byte("<head>"), inject...), 1)
 		} else {

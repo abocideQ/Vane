@@ -41,6 +41,10 @@ type Options struct {
 	DataDir    string
 	MihomoPath string
 	Platform   platform.Platform
+	// ExitFunc is called after graceful shutdown when the running instance must
+	// terminate itself (e.g. after UAC elevation spawned the new instance).
+	// Defaults to os.Exit; tests inject a channel-backed stub.
+	ExitFunc func(int)
 }
 
 // App is Vane's central controller.
@@ -53,6 +57,9 @@ type App struct {
 	workDir     string
 	mihomoPath  string
 	secret      string
+	apiToken    string
+	geoIP       *router.GeoIPResolver
+	exitFn      func(int)
 
 	controllerPort   int
 	relayPort        int
@@ -79,8 +86,9 @@ type App struct {
 	cancel   context.CancelFunc
 	wg       sync.WaitGroup
 
-	opMu     sync.Mutex // serializes takeover / settings / kernel reconfiguration
-	reloadMu sync.Mutex // serializes runtime.yaml regeneration + reload
+	opMu          sync.Mutex // serializes takeover / settings / kernel reconfiguration
+	reloadMu      sync.Mutex // serializes runtime.yaml regeneration + reload
+	shutdownHooks []func(context.Context)
 
 	trafficUp   atomic.Int64
 	trafficDown atomic.Int64
@@ -160,6 +168,19 @@ func NewApp(opts Options) (*App, error) {
 	}
 	a.logs = NewLogBuffer(1000, func(e LogEntry) { a.events.Publish("log", e) })
 	eng.SetWarnLogger(func(msg string) { a.logs.Warnf("[script] %s", msg) })
+
+	// Local API token: every /api request and WebSocket must present it.
+	// VANE_API_TOKEN is an explicit opt-in for development / scripts; by default
+	// a fresh 192-bit random token is generated for each process.
+	a.apiToken = strings.TrimSpace(os.Getenv("VANE_API_TOKEN"))
+	if a.apiToken == "" {
+		a.apiToken = randomHex(24)
+	}
+	if opts.ExitFunc != nil {
+		a.exitFn = opts.ExitFunc
+	} else {
+		a.exitFn = os.Exit
+	}
 
 	a.mihomoPath = a.resolveMihomoPath()
 	a.secret = randomHex(16)
@@ -256,6 +277,22 @@ func (a *App) resolveMihomoPath() string {
 	return name
 }
 
+// APIToken returns the per-process secret required by X-Vane-Token (or the
+// token query parameter for WebSocket upgrades).
+func (a *App) APIToken() string { return a.apiToken }
+
+// AddShutdownHook registers a callback invoked during graceful shutdown (for
+// example closing the HTTP server so a freshly elevated instance can bind the
+// same port). Hooks run before the store is closed.
+func (a *App) AddShutdownHook(fn func(context.Context)) {
+	if fn == nil {
+		return
+	}
+	a.mu.Lock()
+	a.shutdownHooks = append(a.shutdownHooks, fn)
+	a.mu.Unlock()
+}
+
 // Logs returns the application log buffer.
 func (a *App) Logs() *LogBuffer { return a.logs }
 
@@ -297,6 +334,21 @@ func (a *App) Start(ctx context.Context) error {
 		}
 	}
 
+	// Copy bundled geo databases (release packages include geo/) into mihomo's
+	// home before starting the router so GeoIP lookups work from the first call.
+	a.seedGeoData()
+	geoResolver := router.OpenGeoIP(filepath.Join(a.workDir, "Country.mmdb"))
+	if geoResolver == nil {
+		a.logs.Warnf("[vane] 未找到 Country.mmdb，脚本 ctx.geoip 将不可用")
+	}
+	a.mu.Lock()
+	a.geoIP = geoResolver
+	a.mu.Unlock()
+	var geoLookup func(string) string
+	if geoResolver != nil {
+		geoLookup = geoResolver.LookupString
+	}
+
 	settings := a.settingsSnapshot()
 	direct := platform.NewDirectDialFunc(platform.DefaultRoutingMark())
 	relayAddr := fmt.Sprintf("127.0.0.1:%d", a.relayPort)
@@ -310,6 +362,7 @@ func (a *App) Start(ctx context.Context) error {
 		Stagger:      time.Duration(settings.StaggerMs) * time.Millisecond,
 		DirectDial:   direct,
 		Resolver:     resolver,
+		GeoIPLookup:  geoLookup,
 		Cache:        a.store,
 		Overrides:    a.routeOverrides,
 		Script:       a.script,
@@ -339,10 +392,6 @@ func (a *App) Start(ctx context.Context) error {
 	if err := os.WriteFile(a.runtimePath, data, 0o600); err != nil {
 		return fmt.Errorf("write runtime.yaml: %w", err)
 	}
-
-	// Copy bundled geo databases (release packages include geo/) into mihomo's
-	// home so first start is fast and works offline; otherwise mihomo downloads them.
-	a.seedGeoData()
 
 	// Start mihomo sidecar.
 	mgr := mihomo.NewManager(a.mihomoPath, a.workDir, a.runtimePath, fmt.Sprintf("127.0.0.1:%d", a.controllerPort), a.secret)
@@ -420,6 +469,9 @@ func (a *App) Shutdown(ctx context.Context) error {
 	cancel := a.cancel
 	mgr := a.mihomoMgr
 	rs := a.routerSrv
+	geo := a.geoIP
+	a.geoIP = nil
+	hooks := append([]func(context.Context){}, a.shutdownHooks...)
 	a.mu.Unlock()
 
 	if cancel != nil {
@@ -439,6 +491,14 @@ func (a *App) Shutdown(ctx context.Context) error {
 	}
 	if rs != nil {
 		_ = rs.Close()
+	}
+	if geo != nil {
+		_ = geo.Close()
+	}
+	// Close other served resources (e.g. the local HTTP API) before releasing
+	// the store lock so a freshly elevated instance can take over immediately.
+	for _, hook := range hooks {
+		hook(ctx)
 	}
 	// Wait briefly for the traffic watcher, but never hang shutdown.
 	done := make(chan struct{})
@@ -879,9 +939,29 @@ func (a *App) disableSystemProxy() error {
 	return nil
 }
 
-// RequestElevation asks the OS to relaunch Vane with elevated privileges.
+// RequestElevation asks the OS to relaunch Vane with elevated privileges. Once
+// the elevated process has been launched, the current instance performs a
+// graceful shutdown (releasing the bbolt lock, mihomo and ports) and exits so
+// the new instance can take over without lock or port conflicts.
 func (a *App) RequestElevation() error {
-	return a.plat.RequestElevation()
+	if err := a.plat.RequestElevation(); err != nil {
+		return err
+	}
+	a.logs.Infof("[vane] 已请求管理员权限，当前实例即将优雅退出并由新实例接管")
+	go func() {
+		// Give the HTTP response a moment to reach the UI, then release locks.
+		time.Sleep(300 * time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		_ = a.Shutdown(ctx)
+		cancel()
+		a.mu.RLock()
+		exit := a.exitFn
+		a.mu.RUnlock()
+		if exit != nil {
+			exit(0)
+		}
+	}()
+	return nil
 }
 
 // GrantTun grants TUN capabilities to the mihomo binary (pkexec setcap on
@@ -1021,6 +1101,21 @@ func (a *App) UpdateSettings(ctx context.Context, patch SettingsPatch) (store.Se
 		if err := a.reloadRuntime(ctx); err != nil {
 			return s, err
 		}
+	}
+	// In system-proxy takeover mode, changing the mixed port must immediately
+	// re-point the OS proxy and the persisted dirty flag to the new port.
+	if s.Takeover == store.TakeoverSystemProxy && s.MixedPort != old.MixedPort {
+		newAddr := fmt.Sprintf("127.0.0.1:%d", s.MixedPort)
+		if err := a.plat.SetSystemProxy(newAddr); err != nil {
+			return s, fmt.Errorf("更新系统代理端口失败: %w", err)
+		}
+		if df, err := a.store.GetDirtyFlag(); err == nil && df != nil {
+			df.Addr = newAddr
+			if err := a.store.SetDirtyFlag(*df); err != nil {
+				a.logs.Warnf("[vane] 更新系统代理脏标记端口失败: %v", err)
+			}
+		}
+		a.logs.Infof("[vane] 系统代理已同步到新端口 %s", newAddr)
 	}
 	a.events.Publish("settings", s)
 	return s, nil
@@ -1648,7 +1743,17 @@ func (a *App) SaveScript(src string) (compileErrMsg string, err error) {
 func (a *App) Script() string { return a.script.Script() }
 
 // TestScript evaluates src (or the saved script when src is nil) for one context.
+// When an IP is supplied without geoip, the country code is looked up from the
+// bundled Country.mmdb so the try-run panel reflects production behavior.
 func (a *App) TestScript(src *string, input script.RouteContext) script.Result {
+	if input.GeoIP == "" && input.IP != "" {
+		a.mu.RLock()
+		geo := a.geoIP
+		a.mu.RUnlock()
+		if geo != nil {
+			input.GeoIP = geo.LookupString(input.IP)
+		}
+	}
 	if src != nil {
 		return a.script.EvalSource(*src, input)
 	}

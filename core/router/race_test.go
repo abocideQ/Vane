@@ -12,6 +12,70 @@ import (
 	"time"
 )
 
+type trackedConn struct {
+	net.Conn
+	closed atomic.Bool
+}
+
+func (c *trackedConn) Close() error {
+	c.closed.Store(true)
+	return c.Conn.Close()
+}
+
+// TestRaceClosesLoserWhenBothAttemptsComplete exercises the case where both
+// direct and proxy attempts finish around the same time: whichever loses must
+// have its socket closed explicitly (it may already be buffered in the result
+// channel with no context.AfterFunc hook left to close it).
+func TestRaceClosesLoserWhenBothAttemptsComplete(t *testing.T) {
+	for i := 0; i < 4; i++ {
+		hello := buildTLSClientHello("loser-leak.example.com")
+		_, fp, cleanup := newRaceClient(t, hello)
+		sh := buildTLSServerHello()
+		var directConn, proxyConn *trackedConn
+		var mu atomic.Value // unused placeholder to keep closures simple
+		_ = mu
+		out := Race(context.Background(), RaceOptions{
+			First: fp, Stagger: 30 * time.Millisecond, ValidationTimeout: 2 * time.Second,
+			Direct: func(ctx context.Context) (net.Conn, error) {
+				// Small per-iteration variation so both orderings occur.
+				directConn = &trackedConn{Conn: fakeUpstream("serverhello", time.Duration(35+i*3)*time.Millisecond, sh)}
+				return directConn, nil
+			},
+			Proxy: func(ctx context.Context) (net.Conn, error) {
+				proxyConn = &trackedConn{Conn: fakeUpstream("serverhello", time.Duration(35+(3-i)*3)*time.Millisecond, sh)}
+				return proxyConn, nil
+			},
+		})
+		if out.Err != nil {
+			cleanup()
+			t.Fatalf("iteration %d: %v", i, out.Err)
+		}
+		if directConn == nil || proxyConn == nil {
+			cleanup()
+			t.Fatalf("iteration %d: both attempts should have started (direct=%v proxy=%v)", i, directConn != nil, proxyConn != nil)
+		}
+		// Allow the drain goroutine (if any) to observe and close the loser.
+		time.Sleep(120 * time.Millisecond)
+		if out.Winner == "direct" {
+			if !proxyConn.closed.Load() {
+				t.Errorf("iteration %d: losing proxy connection was not closed", i)
+			}
+			if directConn.closed.Load() {
+				t.Errorf("iteration %d: winning direct connection was closed prematurely", i)
+			}
+		} else {
+			if !directConn.closed.Load() {
+				t.Errorf("iteration %d: losing direct connection was not closed", i)
+			}
+			if proxyConn.closed.Load() {
+				t.Errorf("iteration %d: winning proxy connection was closed prematurely", i)
+			}
+		}
+		_ = out.Conn.Close()
+		cleanup()
+	}
+}
+
 func fakeUpstream(behavior string, delay time.Duration, serverHello []byte) net.Conn {
 	a, b := net.Pipe()
 	alert := buildTLSAlert()

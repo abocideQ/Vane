@@ -54,6 +54,7 @@ type Config struct {
 	ValidationTimeout time.Duration
 	DirectDial        platform.DialFunc
 	Resolver          Resolver
+	GeoIPLookup       func(ip string) string // optional: ISO country code, e.g. from Country.mmdb
 	Cache             Cache
 	Overrides         func() []store.Override
 	Script            *script.Engine
@@ -67,6 +68,7 @@ type Server struct {
 	cfg      Config
 	stagger  time.Duration
 	resolver Resolver
+	geoIP    func(string) string
 	cache    Cache
 	script   *script.Engine
 	learning *learningLog
@@ -99,6 +101,7 @@ func NewServer(cfg Config) *Server {
 		cfg:      cfg,
 		stagger:  cfg.Stagger,
 		resolver: cfg.Resolver,
+		geoIP:    cfg.GeoIPLookup,
 		cache:    cfg.Cache,
 		script:   cfg.Script,
 		learning: newLearningLog(300),
@@ -305,11 +308,53 @@ func (s *Server) getCache() Cache {
 	return s.cache
 }
 
+func (s *Server) getGeoIP() func(string) string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.geoIP
+}
+
+// isLoopbackTarget reports whether host is localhost/.localhost or a loopback
+// IP. Such targets must always go DIRECT, never enter the learning stream or
+// learning cache (otherwise localhost would be misclassified as PROXY).
+func isLoopbackTarget(host string) bool {
+	h := strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]"))
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
+}
+
+func (s *Server) forwardLoopback(client net.Conn, host string, port int) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	up, err := s.cfg.DirectDial(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
+	if err != nil {
+		_ = writeSocks5Reply(client, 0x05)
+		return
+	}
+	if err := writeSocks5Reply(client, 0x00); err != nil {
+		_ = up.Close()
+		return
+	}
+	s.pipe(client, up)
+}
+
 func (s *Server) handleConnect(client net.Conn, host string, port int) {
 	start := time.Now()
 	host = normalizeHost(host)
 	if host == "" || port <= 0 || port > 65535 {
 		_ = writeSocks5Reply(client, 0x01)
+		return
+	}
+
+	// Loopback targets (localhost / 127.0.0.0/8 / ::1) always short-circuit to
+	// DIRECT without touching overrides, script, cache or the learning stream.
+	if isLoopbackTarget(host) {
+		s.forwardLoopback(client, host, port)
 		return
 	}
 
@@ -320,13 +365,30 @@ func (s *Server) handleConnect(client net.Conn, host string, port int) {
 	}
 
 	// 2. User JS hook (goja, 50ms hard timeout, degrade to AUTO).
+	var preDNS *DNSAnswer
 	if eng := s.getScript(); eng != nil {
+		ip := ipLiteralOrEmpty(host)
+		if ip == "" {
+			// Best-effort resolution so ctx.ip / ctx.geoip are real values; the
+			// same answer is reused by the racing step below (no duplicate query).
+			ans := s.getResolver().Resolve(context.Background(), host)
+			preDNS = &ans
+			if len(ans.IPs) > 0 {
+				ip = ans.IPs[0].String()
+			}
+		}
+		geo := ""
+		if ip != "" {
+			if lookup := s.getGeoIP(); lookup != nil {
+				geo = lookup(ip)
+			}
+		}
 		res := eng.Eval(script.RouteContext{
 			Host:     host,
 			Port:     port,
 			Protocol: "tcp",
-			Process:  "",
-			IP:       ipLiteralOrEmpty(host),
+			IP:       ip,
+			GeoIP:    geo,
 		})
 		if res.Degraded && res.Error != "" {
 			s.cfg.Logf("[smart] script degraded for %s: %s", host, res.Error)
@@ -351,7 +413,7 @@ func (s *Server) handleConnect(client net.Conn, host string, port int) {
 	}
 
 	// 4. DNS anti-pollution + staggered racing.
-	s.handleRaceConnect(client, host, port, start)
+	s.handleRaceConnect(client, host, port, start, preDNS)
 }
 
 func ipLiteralOrEmpty(host string) string {
@@ -522,14 +584,20 @@ func (s *Server) forwardFast(client net.Conn, host string, port int, target, sou
 	}
 }
 
-func (s *Server) handleRaceConnect(client net.Conn, host string, port int, start time.Time) {
+func (s *Server) handleRaceConnect(client net.Conn, host string, port int, start time.Time, pre *DNSAnswer) {
 	resolver := s.getResolver()
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 	elapsed := func() float64 { return float64(time.Since(start).Microseconds()) / 1000 }
 
-	// Step 0: DNS anti-pollution fast check.
-	dnsAns := resolver.Resolve(ctx, host)
+	// Step 0: DNS anti-pollution fast check. Reuse the answer already fetched
+	// for the script context, if any.
+	var dnsAns DNSAnswer
+	if pre != nil {
+		dnsAns = *pre
+	} else {
+		dnsAns = resolver.Resolve(ctx, host)
+	}
 	if dnsAns.Poisoned {
 		up, err := s.dialProxy(ctx, "", host, port)
 		if err != nil {

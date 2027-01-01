@@ -34,6 +34,7 @@ type fakePlatform struct {
 	elevated     bool
 	tunReady     bool
 	autoStart    bool
+	elevateCalls int
 }
 
 func newFakePlatform() *fakePlatform {
@@ -88,7 +89,12 @@ func (f *fakePlatform) CheckTunPrivilege(bin string) (bool, string) {
 	return false, "fake-tun-not-ready"
 }
 func (f *fakePlatform) GrantTunPrivilege(bin string) error { return nil }
-func (f *fakePlatform) RequestElevation() error            { return nil }
+func (f *fakePlatform) RequestElevation() error {
+	f.mu.Lock()
+	f.elevateCalls++
+	f.mu.Unlock()
+	return nil
+}
 func (f *fakePlatform) SetAutoStart(enabled bool, exe string) error {
 	f.mu.Lock()
 	f.autoStart = enabled
@@ -149,6 +155,7 @@ func (c *apiClient) req(method, path string, body any) (int, []byte) {
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	req.Header.Set("X-Vane-Token", c.app.APIToken())
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		c.t.Fatalf("%s %s: %v", method, path, err)
@@ -588,6 +595,174 @@ func winProcOrLin(winProc, linProc string) string {
 	return linProc
 }
 
+func TestAPISecurityCORSOriginAndToken(t *testing.T) {
+	app := newTestApp(t, newFakePlatform())
+	token := app.APIToken()
+	if len(token) < 32 {
+		t.Fatalf("expected a strong random API token, got len=%d", len(token))
+	}
+	srv := NewServer(app, nil)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	client := &http.Client{}
+
+	do := func(method, path, origin, tok string, preflight bool) (*http.Response, string) {
+		t.Helper()
+		req, err := http.NewRequest(method, ts.URL+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+		}
+		if tok != "" {
+			req.Header.Set("X-Vane-Token", tok)
+		}
+		if preflight {
+			req.Header.Set("Access-Control-Request-Method", "PUT")
+			req.Header.Set("Access-Control-Request-Headers", "content-type,x-vane-token")
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		return resp, string(body)
+	}
+
+	// 1. Allowed preflight from Wails WebView origin (no token required for OPTIONS).
+	for _, origin := range []string{"http://wails.localhost", "https://wails.localhost", "wails://wails", "http://127.0.0.1:5173", "http://localhost:17890"} {
+		resp, body := do("OPTIONS", "/api/mode", origin, "", true)
+		if resp.StatusCode != http.StatusNoContent {
+			t.Errorf("preflight from %s: status=%d body=%s", origin, resp.StatusCode, body)
+		}
+		if got := resp.Header.Get("Access-Control-Allow-Origin"); got != origin {
+			t.Errorf("preflight from %s: ACAO=%q", origin, got)
+		}
+		if !strings.Contains(strings.ToLower(resp.Header.Get("Access-Control-Allow-Headers")), "x-vane-token") {
+			t.Errorf("preflight from %s: ACAH missing X-Vane-Token: %q", origin, resp.Header.Get("Access-Control-Allow-Headers"))
+		}
+		if !strings.Contains(resp.Header.Get("Access-Control-Allow-Methods"), "PUT") {
+			t.Errorf("preflight from %s: ACAM missing PUT", origin)
+		}
+	}
+
+	// 2. Malicious public origins are rejected and never get CORS headers.
+	for _, origin := range []string{"https://evil.example", "http://evil.example:7890", "null", "file://"} {
+		resp, _ := do("OPTIONS", "/api/mode", origin, "", true)
+		if resp.StatusCode != http.StatusForbidden {
+			t.Errorf("evil preflight %s: status=%d want 403", origin, resp.StatusCode)
+		}
+		if resp.Header.Get("Access-Control-Allow-Origin") != "" {
+			t.Errorf("evil origin %s must not receive ACAO", origin)
+		}
+		resp, _ = do("GET", "/api/status", origin, token, false)
+		if resp.StatusCode != http.StatusForbidden {
+			t.Errorf("evil GET %s with token should still be 403, got %d", origin, resp.StatusCode)
+		}
+	}
+
+	// 3. Missing / wrong token -> 401, even from allowed origins.
+	for _, tok := range []string{"", "wrong-token"} {
+		resp, _ := do("GET", "/api/status", "http://127.0.0.1:17890", tok, false)
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Errorf("token %q: status=%d want 401", tok, resp.StatusCode)
+		}
+		resp, _ = do("PUT", "/api/mode", "http://wails.localhost", tok, false)
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Errorf("PUT with token %q should be 401, got %d", tok, resp.StatusCode)
+		}
+	}
+
+	// 4. Valid token + allowed origin -> 200 with echoed ACAO.
+	resp, _ := do("GET", "/api/status", "http://wails.localhost", token, false)
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("Access-Control-Allow-Origin") != "http://wails.localhost" {
+		t.Errorf("authorized cross-origin request failed: status=%d ACAO=%q", resp.StatusCode, resp.Header.Get("Access-Control-Allow-Origin"))
+	}
+
+	// 5. Server.Start() must mount the secured Handler (not the bare mux).
+	live := NewServer(app, nil)
+	if err := live.Start("127.0.0.1:0"); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = live.Shutdown(ctx)
+	}()
+	req, _ := http.NewRequest("OPTIONS", "http://"+live.Addr()+"/api/mode", nil)
+	req.Header.Set("Origin", "http://wails.localhost")
+	req.Header.Set("Access-Control-Request-Method", "PUT")
+	liveResp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveResp.Body.Close()
+	if liveResp.StatusCode != http.StatusNoContent || liveResp.Header.Get("Access-Control-Allow-Origin") != "http://wails.localhost" {
+		t.Errorf("Start() is not serving Handler middleware: status=%d ACAO=%q", liveResp.StatusCode, liveResp.Header.Get("Access-Control-Allow-Origin"))
+	}
+	// And unauthenticated request to the live server is 401.
+	liveResp, err = client.Get("http://" + live.Addr() + "/api/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveResp.Body.Close()
+	if liveResp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("live server should require token, got %d", liveResp.StatusCode)
+	}
+}
+
+func TestElevationGracefulShutdownAndHooks(t *testing.T) {
+	fp := newFakePlatform()
+	exitCh := make(chan int, 1)
+	app, err := NewApp(Options{
+		DataDir:    t.TempDir(),
+		MihomoPath: filepath.Join(t.TempDir(), "missing-mihomo"),
+		Platform:   fp,
+		ExitFunc:   func(code int) { exitCh <- code },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	hookCalled := make(chan struct{}, 1)
+	app.AddShutdownHook(func(ctx context.Context) {
+		select {
+		case hookCalled <- struct{}{}:
+		default:
+		}
+	})
+	if err := app.RequestElevation(); err != nil {
+		t.Fatalf("RequestElevation: %v", err)
+	}
+	if fp.elevateCalls != 1 {
+		t.Errorf("elevation not requested from platform")
+	}
+	select {
+	case code := <-exitCh:
+		if code != 0 {
+			t.Errorf("exit code=%d want 0", code)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("old instance did not exit after elevation")
+	}
+	select {
+	case <-hookCalled:
+	default:
+		t.Errorf("shutdown hook was not invoked before exit")
+	}
+	// Store / kernel must be released: a new App must be able to acquire the
+	// same data directory immediately (simulating the elevated instance).
+	app2, err := NewApp(Options{DataDir: app.DataDir(), MihomoPath: filepath.Join(t.TempDir(), "missing-mihomo"), Platform: newFakePlatform()})
+	if err != nil {
+		t.Fatalf("new elevated instance could not open store after old shutdown: %v", err)
+	}
+	_ = app2.store.Close()
+}
+
 func TestTakeoverTunRequiresPrivilege(t *testing.T) {
 	fp := newFakePlatform()
 	fp.tunReady = false
@@ -610,12 +785,64 @@ func TestTakeoverTunRequiresPrivilege(t *testing.T) {
 	}
 }
 
+func TestSystemProxyPortChangeRefreshesSystemProxy(t *testing.T) {
+	fp := newFakePlatform()
+	app := newTestApp(t, fp)
+	ctx := context.Background()
+
+	// Simulate an active system-proxy takeover on port 7890.
+	if err := app.enableSystemProxy(7890); err != nil {
+		t.Fatal(err)
+	}
+	app.mu.Lock()
+	app.settings.Takeover = store.TakeoverSystemProxy
+	current := app.settings
+	app.mu.Unlock()
+	if err := app.store.SaveSettings(current); err != nil {
+		t.Fatal(err)
+	}
+
+	newPort := 7891
+	updated, err := app.UpdateSettings(ctx, SettingsPatch{MixedPort: &newPort})
+	if err != nil {
+		t.Fatalf("UpdateSettings: %v", err)
+	}
+	if updated.MixedPort != 7891 {
+		t.Errorf("mixedPort=%d want 7891", updated.MixedPort)
+	}
+	fp.mu.Lock()
+	addr := fp.setAddr
+	calls := fp.setCalled
+	fp.mu.Unlock()
+	if addr != "127.0.0.1:7891" {
+		t.Errorf("system proxy not refreshed to new port: addr=%q", addr)
+	}
+	if calls != 2 {
+		t.Errorf("expected SetSystemProxy called twice (init + port change), got %d", calls)
+	}
+	df, err := app.store.GetDirtyFlag()
+	if err != nil || df == nil {
+		t.Fatalf("dirty flag missing: %v", err)
+	}
+	if df.Addr != "127.0.0.1:7891" {
+		t.Errorf("dirty flag Addr=%q want 127.0.0.1:7891", df.Addr)
+	}
+	// The original pre-takeover state must remain intact for later restore.
+	if df.State.Raw["ProxyEnable"] != "0" {
+		t.Errorf("original proxy state was overwritten: %+v", df.State.Raw)
+	}
+}
+
 func TestWebSocketBroadcast(t *testing.T) {
 	app := newTestApp(t, newFakePlatform())
 	srv := NewServer(app, nil)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
-	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/api/ws"
+	// Missing token must be rejected before the WebSocket upgrade.
+	if _, resp, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(ts.URL, "http")+"/api/ws", nil); err == nil || resp == nil || resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("websocket without token should return 401, resp=%v err=%v", resp, err)
+	}
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/api/ws?token=" + app.APIToken()
 	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
 	if err != nil {
 		t.Fatalf("ws dial: %v", err)
@@ -664,6 +891,10 @@ func TestStaticSPAFallback(t *testing.T) {
 	resp.Body.Close()
 	if !strings.Contains(string(b), "vane-ui") {
 		t.Errorf("SPA fallback failed: %s", b)
+	}
+	// index.html must carry the per-process API token for the same-origin UI.
+	if !strings.Contains(string(b), "__VANE_TOKEN__") || !strings.Contains(string(b), app.APIToken()) {
+		t.Errorf("index.html does not inject API token")
 	}
 	resp, _ = http.Get(ts.URL + "/assets/a.js")
 	b, _ = io.ReadAll(resp.Body)

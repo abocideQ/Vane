@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"net"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -103,6 +104,9 @@ func (s *Server) handleUDPAssociate(ctl net.Conn) {
 
 func (s *Server) udpDecision(host string, port int) string {
 	h := normalizeHost(host)
+	if isLoopbackTarget(h) {
+		return "DIRECT"
+	}
 	if ov, ok := s.matchOverride(h); ok {
 		d, _ := parseTarget(ov.Target)
 		if d == "" {
@@ -128,7 +132,11 @@ func (s *Server) udpDecision(host string, port int) string {
 }
 
 func (s *Server) resolveUDPTarget(host string, port int) (*net.UDPAddr, error) {
-	if ip := net.ParseIP(host); ip != nil {
+	h := normalizeHost(host)
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
+		return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port}, nil
+	}
+	if ip := net.ParseIP(h); ip != nil {
 		return &net.UDPAddr{IP: ip, Port: port}, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)

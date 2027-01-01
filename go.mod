@@ -6,6 +6,7 @@ require (
 	github.com/dop251/goja v0.0.0-20261231123138-920737dd7ef2
 	github.com/gorilla/websocket v1.5.3
 	github.com/miekg/dns v1.1.75
+	github.com/oschwald/maxminddb-golang v1.13.1
 	github.com/shirou/gopsutil/v3 v3.24.5
 	github.com/wailsapp/wails/v3 v3.2.0
 	go.etcd.io/bbolt v1.5.1

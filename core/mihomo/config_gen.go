@@ -127,14 +127,21 @@ type tunConfig struct {
 }
 
 type dnsConfig struct {
-	Enable                bool     `yaml:"enable"`
-	IPv6                  bool     `yaml:"ipv6"`
-	EnhancedMode          string   `yaml:"enhanced-mode"`
-	FakeIPRange           string   `yaml:"fake-ip-range"`
-	FakeIPFilter          []string `yaml:"fake-ip-filter"`
-	DefaultNameserver     []string `yaml:"default-nameserver"`
-	Nameserver            []string `yaml:"nameserver"`
-	ProxyServerNameserver []string `yaml:"proxy-server-nameserver"`
+	Enable                bool              `yaml:"enable"`
+	IPv6                  bool              `yaml:"ipv6"`
+	EnhancedMode          string            `yaml:"enhanced-mode"`
+	FakeIPRange           string            `yaml:"fake-ip-range"`
+	FakeIPFilter          []string          `yaml:"fake-ip-filter"`
+	DefaultNameserver     []string          `yaml:"default-nameserver"`
+	Nameserver            []string          `yaml:"nameserver"`
+	ProxyServerNameserver []string          `yaml:"proxy-server-nameserver"`
+	Fallback              []string          `yaml:"fallback"`
+	FallbackFilter        dnsFallbackFilter `yaml:"fallback-filter"`
+}
+
+type dnsFallbackFilter struct {
+	GeoIP     bool   `yaml:"geoip"`
+	GeoIPCode string `yaml:"geoip-code"`
 }
 
 var defaultSelfProcesses = []string{"vane.exe", "vane-daemon.exe", "vane-desktop.exe", "vane", "vane-daemon", "vane-desktop"}
@@ -337,6 +344,12 @@ func GenerateConfig(opts ConfigOptions) ([]byte, error) {
 		addedProc[key] = true
 		rules = append(rules, fmt.Sprintf("PROCESS-NAME,%s,DIRECT", p))
 	}
+	// Layer 1 local names and IPv6 loopback are always DIRECT.
+	rules = append(rules,
+		"DOMAIN,localhost,DIRECT",
+		"DOMAIN-SUFFIX,local,DIRECT",
+		"IP-CIDR6,::1/128,DIRECT,no-resolve",
+	)
 	// Layer 1 LAN / reserved CIDR direct (never affected by mode).
 	for _, cidr := range []string{
 		"127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10",
@@ -414,6 +427,13 @@ func GenerateConfig(opts ConfigOptions) ([]byte, error) {
 			DefaultNameserver:     []string{"223.5.5.5", "119.29.29.29"},
 			Nameserver:            []string{"223.5.5.5", "119.29.29.29"},
 			ProxyServerNameserver: []string{"223.5.5.5", "119.29.29.29"},
+			// Encrypted fallback DNS: only used when the domestic answer is
+			// filtered out as non-CN (fallback-filter geoip: CN).
+			Fallback: []string{
+				"https://cloudflare-dns.com/dns-query",
+				"https://dns.google/dns-query",
+			},
+			FallbackFilter: dnsFallbackFilter{GeoIP: true, GeoIPCode: "CN"},
 		},
 		Proxies:     proxies,
 		ProxyGroups: groups,

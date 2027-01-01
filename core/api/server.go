@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"net/url"
 	"path"
 	"strconv"
 	"strings"
@@ -42,17 +44,77 @@ func NewServer(app *App, staticFS fs.FS) *Server {
 	return s
 }
 
+// IsAllowedOrigin reports whether an Origin header may call the local API.
+// Only loopback origins and the Wails WebView origin are allowed; arbitrary
+// public websites must never be able to read or mutate Vane's local API.
+func IsAllowedOrigin(origin string) bool {
+	origin = strings.TrimSpace(origin)
+	if origin == "" {
+		return false
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	switch scheme {
+	case "http", "https", "wails":
+	default:
+		return false
+	}
+	if host == "localhost" || host == "127.0.0.1" || host == "::1" {
+		return true
+	}
+	// Wails v3 WebView origins (e.g. http://wails.localhost, wails://wails).
+	if host == "wails.localhost" || host == "wails" {
+		return true
+	}
+	return false
+}
+
+// authorizeRequest enforces the per-process X-Vane-Token on every /api route.
+// WebSocket upgrades may pass ?token= because browsers cannot set custom
+// headers on native WebSocket connections.
+func (s *Server) authorizeRequest(r *http.Request) bool {
+	token := r.Header.Get("X-Vane-Token")
+	if token == "" && r.URL.Path == "/api/ws" {
+		token = r.URL.Query().Get("token")
+	}
+	expected := s.app.APIToken()
+	if token == "" || expected == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(token), []byte(expected)) == 1
+}
+
 // Handler returns the root HTTP handler (API routes + optional static UI).
-// CORS headers allow the Wails desktop shell (different WebView origin) to
-// call the local loopback API directly, including WebSocket upgrades.
+// It applies an Origin allowlist (loopback + Wails), handles CORS preflight,
+// and requires the per-process X-Vane-Token on all /api requests.
 func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusNoContent)
-			return
+		isAPI := strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/api"
+		if isAPI {
+			origin := r.Header.Get("Origin")
+			if origin != "" {
+				if !IsAllowedOrigin(origin) {
+					writeErr(w, http.StatusForbidden, "origin not allowed")
+					return
+				}
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				w.Header().Add("Vary", "Origin")
+				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Vane-Token, Authorization")
+				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+				w.Header().Set("Access-Control-Max-Age", "600")
+			}
+			if r.Method == http.MethodOptions {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			if !s.authorizeRequest(r) {
+				writeErr(w, http.StatusUnauthorized, "missing or invalid X-Vane-Token")
+				return
+			}
 		}
 		s.mux.ServeHTTP(w, r)
 	})
@@ -65,7 +127,7 @@ func (s *Server) Start(addr string) error {
 		return fmt.Errorf("api listen %s: %w", addr, err)
 	}
 	srv := &http.Server{
-		Handler:           s.mux,
+		Handler:           s.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	s.mu.Lock()
@@ -526,7 +588,6 @@ func (s *Server) handleTestScript(w http.ResponseWriter, r *http.Request) {
 		Host     string  `json:"host"`
 		Port     int     `json:"port"`
 		Protocol string  `json:"protocol"`
-		Process  string  `json:"process"`
 		IP       string  `json:"ip"`
 		GeoIP    string  `json:"geoip"`
 	}
@@ -543,7 +604,6 @@ func (s *Server) handleTestScript(w http.ResponseWriter, r *http.Request) {
 		Host:     req.Host,
 		Port:     req.Port,
 		Protocol: req.Protocol,
-		Process:  req.Process,
 		IP:       req.IP,
 		GeoIP:    req.GeoIP,
 	})
@@ -581,7 +641,13 @@ func (s *Server) handleLogsExport(w http.ResponseWriter, r *http.Request) {
 var wsUpgrader = websocket.Upgrader{
 	ReadBufferSize:  4096,
 	WriteBufferSize: 4096,
-	CheckOrigin:     func(r *http.Request) bool { return true }, // local loopback API only
+	// Browsers always send Origin on WebSocket handshakes; allow only the
+	// loopback UI and the Wails WebView origin (plus non-browser clients with
+	// no Origin header, which still must present the X-Vane-Token).
+	CheckOrigin: func(r *http.Request) bool {
+		origin := r.Header.Get("Origin")
+		return origin == "" || IsAllowedOrigin(origin)
+	},
 }
 
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
@@ -631,19 +697,37 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
-	if p == "" {
-		p = "index.html"
+	if p == "" || p == "index.html" {
+		s.serveIndexHTML(w, r)
+		return
 	}
 	if st, err := fs.Stat(s.static, p); err == nil && !st.IsDir() {
 		http.FileServer(http.FS(s.static)).ServeHTTP(w, r)
 		return
 	}
 	// SPA fallback to index.html for client-side routes.
+	s.serveIndexHTML(w, r)
+}
+
+// ServeIndexHTMLWithToken injects the per-process API token into index.html.
+// It is shared by the headless daemon (via handleStatic) and exported so the
+// Wails desktop asset handler can use the exact same injection logic.
+func InjectTokenIntoHTML(data []byte, token string) []byte {
+	encoded, _ := json.Marshal(token)
+	inject := []byte("<script>window.__VANE_TOKEN__=" + string(encoded) + ";</script>")
+	if bytes.Contains(data, []byte("<head>")) {
+		return bytes.Replace(data, []byte("<head>"), append([]byte("<head>"), inject...), 1)
+	}
+	return append(inject, data...)
+}
+
+func (s *Server) serveIndexHTML(w http.ResponseWriter, r *http.Request) {
 	data, err := fs.ReadFile(s.static, "index.html")
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
+	data = InjectTokenIntoHTML(data, s.app.APIToken())
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
 	_, _ = w.Write(data)

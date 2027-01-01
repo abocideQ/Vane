@@ -48,6 +48,9 @@ func main() {
 	}
 
 	srv := api.NewServer(app, frontend.DistFS())
+	app.AddShutdownHook(func(hctx context.Context) {
+		_ = srv.Shutdown(hctx)
+	})
 	if err := srv.Start(*listen); err != nil {
 		logger.Printf("start API server: %v", err)
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
