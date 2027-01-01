@@ -196,6 +196,11 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("GET /api/script", s.handleGetScript)
 	m.HandleFunc("PUT /api/script", s.handleSaveScript)
 	m.HandleFunc("POST /api/script/test", s.handleTestScript)
+	m.HandleFunc("GET /api/update", s.handleGetUpdate)
+	m.HandleFunc("POST /api/update/check", s.handleCheckUpdate)
+	m.HandleFunc("POST /api/update/download", s.handleDownloadUpdate)
+	m.HandleFunc("POST /api/update/open", s.handleOpenUpdateURL)
+	m.HandleFunc("POST /api/update/reveal", s.handleRevealUpdateFile)
 	m.HandleFunc("GET /api/learning", s.handleLearning)
 	m.HandleFunc("GET /api/logs", s.handleLogs)
 	m.HandleFunc("GET /api/logs/export", s.handleLogsExport)
@@ -689,6 +694,68 @@ func (s *Server) handleTestScript(w http.ResponseWriter, r *http.Request) {
 		GeoIP:    req.GeoIP,
 	})
 	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleGetUpdate(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.app.UpdateInfo())
+}
+
+func (s *Server) handleCheckUpdate(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+	defer cancel()
+	info, err := s.app.CheckUpdate(ctx, true)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, info)
+}
+
+func (s *Server) handleDownloadUpdate(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Asset string `json:"asset"`
+	}
+	if !decodeBody(w, r, &req) {
+		return
+	}
+	if strings.TrimSpace(req.Asset) == "" {
+		writeErr(w, http.StatusBadRequest, "请选择要下载的更新包")
+		return
+	}
+	path, err := s.app.DownloadUpdate(r.Context(), req.Asset)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"path": path, "asset": req.Asset})
+}
+
+func (s *Server) handleOpenUpdateURL(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		URL string `json:"url"`
+	}
+	if !decodeBody(w, r, &req) {
+		return
+	}
+	if err := s.app.OpenUpdateURL(req.URL); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleRevealUpdateFile(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Path string `json:"path"`
+	}
+	if !decodeBody(w, r, &req) {
+		return
+	}
+	if err := s.app.RevealDownloadedFile(req.Path); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Server) handleLearning(w http.ResponseWriter, r *http.Request) {

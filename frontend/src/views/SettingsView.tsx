@@ -2,12 +2,14 @@ import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   api,
   apiDownload,
+  formatBytes,
   formatClock,
   LogEntry,
   MODE_LABEL,
   Settings,
   Status,
   TAKEOVER_LABEL,
+  UpdateInfo,
 } from '../api'
 import { Icon, Segmented, Spinner, Toggle } from '../components/ui'
 import type { Notify } from '../App'
@@ -44,6 +46,12 @@ export default function SettingsView({
   const [busy, setBusy] = useState<string | null>(null)
   const [granting, setGranting] = useState(false)
   const [advancedOpen, setAdvancedOpen] = useState(false)
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null)
+  const [checkingUpdate, setCheckingUpdate] = useState(false)
+  const [downloadingUpdate, setDownloadingUpdate] = useState(false)
+  const [downloadedPath, setDownloadedPath] = useState('')
+  const [updateError, setUpdateError] = useState('')
+  const [selectedAsset, setSelectedAsset] = useState('')
   const [logs, setLogs] = useState<LogEntry[]>([])
   const [logsAuto, setLogsAuto] = useState(true)
   const [logFilter, setLogFilter] = useState<LogFilter>('all')
@@ -121,6 +129,108 @@ export default function SettingsView({
       setGranting(false)
     }
   }
+
+  // Load the cached update-check result (a background check runs shortly after
+  // startup). If it has not finished yet, poll the local cache briefly.
+  useEffect(() => {
+    let cancelled = false
+    let timer = 0
+    let attempts = 0
+    const load = () => {
+      api<UpdateInfo>('/api/update')
+        .then((info) => {
+          if (cancelled) return
+          if (info && info.checked) {
+            setUpdateInfo(info)
+            const rec = info.recommendedAsset || (info.assets && info.assets[0]?.name) || ''
+            setSelectedAsset(rec)
+            return
+          }
+          if (attempts++ < 12) timer = window.setTimeout(load, 2500)
+        })
+        .catch(() => {
+          if (!cancelled && attempts++ < 12) timer = window.setTimeout(load, 2500)
+        })
+    }
+    load()
+    return () => {
+      cancelled = true
+      if (timer) window.clearTimeout(timer)
+    }
+  }, [status.updateAvailable])
+
+  const checkUpdate = async () => {
+    if (checkingUpdate) return
+    setCheckingUpdate(true)
+    setUpdateError('')
+    setDownloadedPath('')
+    try {
+      const info = await api<UpdateInfo>('/api/update/check', { method: 'POST' })
+      setUpdateInfo(info)
+      const rec = info.recommendedAsset || (info.assets && info.assets[0]?.name) || ''
+      setSelectedAsset(rec)
+      if (info.hasUpdate) {
+        notify(`发现新版本 ${info.latestVersion}`, 'success')
+      } else {
+        notify(`已是最新版本 v${info.currentVersion.replace(/^v/i, '')}`, 'info')
+      }
+      await refresh()
+    } catch (e: any) {
+      const msg = e?.message || '检查更新失败'
+      setUpdateError(msg)
+      notify(msg, 'error')
+    } finally {
+      setCheckingUpdate(false)
+    }
+  }
+
+  const downloadUpdate = async () => {
+    if (!selectedAsset || downloadingUpdate) return
+    setDownloadingUpdate(true)
+    setUpdateError('')
+    try {
+      const res = await api<{ path: string; asset: string }>('/api/update/download', {
+        method: 'POST',
+        body: { asset: selectedAsset },
+      })
+      setDownloadedPath(res.path)
+      notify(`更新包已下载：${selectedAsset}`, 'success')
+    } catch (e: any) {
+      const msg = e?.message || '下载更新包失败'
+      setUpdateError(msg)
+      notify(msg, 'error')
+    } finally {
+      setDownloadingUpdate(false)
+    }
+  }
+
+  const openReleasePage = async () => {
+    const url = updateInfo?.htmlUrl
+    if (!url) return
+    try {
+      await api('/api/update/open', { method: 'POST', body: { url } })
+    } catch {
+      window.open(url, '_blank', 'noopener,noreferrer')
+    }
+  }
+
+  const revealDownloaded = async () => {
+    if (!downloadedPath) return
+    try {
+      await api('/api/update/reveal', { method: 'POST', body: { path: downloadedPath } })
+    } catch (e: any) {
+      notify(e?.message || '打开文件夹失败', 'error')
+    }
+  }
+
+  const assetInstallHint = (() => {
+    const n = selectedAsset.toLowerCase()
+    if (n.endsWith('.deb')) return '安装方式：sudo apt install ./文件名'
+    if (n.endsWith('.appimage')) return '使用方式：chmod +x 后直接运行，或运行 scripts/install-appimage.sh 集成应用菜单与图标'
+    if (n.endsWith('.zip')) return '解压后替换原程序目录并重新启动 Vane'
+    if (n.endsWith('.tar.gz')) return '解压后替换旧文件并重新启动 Vane'
+    return '下载完成后按发布说明安装并重新启动 Vane'
+  })()
 
   // Logs are only polled while the diagnostics panel is expanded.
   useEffect(() => {
@@ -307,6 +417,86 @@ export default function SettingsView({
           </button>
         </section>
       )}
+
+      {/* Version & updates */}
+      <section className="rounded-[24px] bg-g-surface px-5 py-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <span className="text-sm text-g-text">版本更新</span>
+              <span className="rounded-full bg-g-bg px-2 py-0.5 font-mono text-[10px] text-g-muted">v{status.version}</span>
+            </div>
+            {updateInfo?.checked ? (
+              updateInfo.hasUpdate ? (
+                <div className="mt-1 text-xs text-g-accent">发现新版本 {updateInfo.latestVersion}</div>
+              ) : (
+                <div className="mt-1 text-xs text-g-muted">已是最新版本</div>
+              )
+            ) : (
+              <div className="mt-1 text-xs text-g-muted">从 GitHub Releases 检查新版本</div>
+            )}
+          </div>
+          <button className="btn-ghost btn-sm" disabled={checkingUpdate} onClick={checkUpdate}>
+            {checkingUpdate ? <Spinner className="h-3.5 w-3.5" /> : <Icon name="refresh" className="h-3.5 w-3.5" />}
+            检查更新
+          </button>
+        </div>
+
+        {updateInfo?.checked && updateInfo.hasUpdate && (
+          <div className="mt-4 space-y-3 border-t border-white/[0.045] pt-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-sm text-g-text">{updateInfo.releaseName || updateInfo.latestVersion}</div>
+              {updateInfo.publishedAt && (
+                <span className="text-[11px] text-g-dim">{new Date(updateInfo.publishedAt).toLocaleDateString('zh-CN')}</span>
+              )}
+            </div>
+            {updateInfo.notes && (
+              <div className="max-h-36 overflow-y-auto whitespace-pre-line rounded-2xl bg-g-bg p-3 text-[11px] leading-relaxed text-g-muted">
+                {updateInfo.notes}
+              </div>
+            )}
+            {updateInfo.assets.length > 0 ? (
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                <select
+                  className="input min-w-0 flex-1 px-3 py-2 text-xs"
+                  value={selectedAsset}
+                  onChange={(e) => setSelectedAsset(e.target.value)}
+                >
+                  {updateInfo.assets.map((a) => (
+                    <option key={a.name} value={a.name} className="bg-g-surface">
+                      {a.name}（{formatBytes(a.size)}）
+                    </option>
+                  ))}
+                </select>
+                <div className="flex shrink-0 gap-2">
+                  <button className="btn-primary btn-sm" disabled={downloadingUpdate || !selectedAsset} onClick={downloadUpdate}>
+                    {downloadingUpdate ? <Spinner className="h-3.5 w-3.5" /> : <Icon name="download" className="h-3.5 w-3.5" />}
+                    {downloadingUpdate ? '下载中…' : '下载更新包'}
+                  </button>
+                  <button className="btn-ghost btn-sm" onClick={openReleasePage}>
+                    打开发布页
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <button className="btn-primary btn-sm" onClick={openReleasePage}>
+                打开发布页
+              </button>
+            )}
+            {selectedAsset && <p className="text-[11px] leading-relaxed text-g-dim">{assetInstallHint}</p>}
+            {downloadedPath && (
+              <div className="rounded-2xl bg-g-bg p-3">
+                <div className="text-[11px] text-g-green">更新包已下载</div>
+                <div className="mt-1 break-all font-mono text-[10px] text-g-muted">{downloadedPath}</div>
+                <button className="btn-ghost btn-sm mt-2" onClick={revealDownloaded}>
+                  打开所在文件夹
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+        {updateError && <div className="mt-3 text-[11px] leading-relaxed text-g-red">{updateError}</div>}
+      </section>
 
       {/* Advanced & diagnostics (collapsed by default) */}
       <section className="overflow-hidden rounded-[24px] bg-g-surface">

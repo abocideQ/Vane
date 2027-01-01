@@ -31,6 +31,7 @@ import (
 	"vane/core/script"
 	"vane/core/store"
 	"vane/core/sub"
+	"vane/core/update"
 )
 
 // Version is the Vane release version (overridable via -ldflags).
@@ -74,10 +75,14 @@ type App struct {
 	guardMgr *guard.Manager
 	script   *script.Engine
 
-	mihomoMgr    *mihomo.Manager
-	mihomoClient *mihomo.Client
-	modeSw       *mode.Switcher
-	routerSrv    *router.Server
+	mihomoMgr     *mihomo.Manager
+	mihomoClient  *mihomo.Client
+	modeSw        *mode.Switcher
+	routerSrv     *router.Server
+	updateChecker *update.Checker
+	updateCheckMu sync.Mutex
+	updateMu      sync.Mutex
+	updateInfo    *update.Info
 
 	mu       sync.RWMutex
 	settings store.Settings
@@ -202,6 +207,7 @@ func NewApp(opts Options) (*App, error) {
 		guard.SelfProcessSet(),
 		parseModeOr(settings.Mode, mode.Smart))
 	a.modeSw.SetSmartFallbackProxy(settings.SmartFallbackProxy)
+	a.updateChecker = update.NewChecker(a.version)
 	return a, nil
 }
 
@@ -436,6 +442,19 @@ func (a *App) Start(ctx context.Context) error {
 		defer a.wg.Done()
 		a.subscriptionRefreshLoop(watchCtx)
 	}()
+
+	// Background update check shortly after startup (public GitHub Releases).
+	if os.Getenv("VANE_DISABLE_UPDATE_CHECK") != "1" {
+		a.wg.Add(1)
+		go func() {
+			defer a.wg.Done()
+			select {
+			case <-time.After(3 * time.Second):
+				_, _ = a.CheckUpdate(watchCtx, false)
+			case <-watchCtx.Done():
+			}
+		}()
+	}
 
 	// Apply persisted takeover state.
 	switch settings.Takeover {
@@ -1871,24 +1890,155 @@ func (a *App) Learning(limit int) []router.Entry {
 // Status
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Update checking / download
+// ---------------------------------------------------------------------------
+
+const updateCacheTTL = 30 * time.Minute
+
+// UpdateInfo returns the cached update check result. When no check has been
+// performed yet, Checked is false and CurrentVersion is still populated.
+func (a *App) UpdateInfo() update.Info {
+	a.updateMu.Lock()
+	defer a.updateMu.Unlock()
+	if a.updateInfo == nil {
+		return update.Info{CurrentVersion: a.version, Checked: false, Assets: []update.Asset{}}
+	}
+	return *a.updateInfo
+}
+
+// CheckUpdate queries GitHub Releases for the newest version. When force is
+// false, a cached result younger than 30 minutes is returned without a request.
+func (a *App) CheckUpdate(ctx context.Context, force bool) (update.Info, error) {
+	if !force {
+		a.updateMu.Lock()
+		if a.updateInfo != nil && time.Since(a.updateInfo.CheckedAt) < updateCacheTTL {
+			info := *a.updateInfo
+			a.updateMu.Unlock()
+			return info, nil
+		}
+		a.updateMu.Unlock()
+	}
+	a.updateCheckMu.Lock()
+	defer a.updateCheckMu.Unlock()
+
+	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	info, err := a.updateChecker.Check(cctx)
+	if err != nil {
+		if force {
+			a.logs.Warnf("[vane] 检查更新失败: %v", err)
+		}
+		return update.Info{CurrentVersion: a.version, Checked: false, Assets: []update.Asset{}}, err
+	}
+	a.updateMu.Lock()
+	a.updateInfo = &info
+	a.updateMu.Unlock()
+	if info.HasUpdate {
+		a.logs.Infof("[vane] 发现新版本 %s（当前 %s）", info.LatestVersion, a.version)
+	} else {
+		a.logs.Infof("[vane] 已是最新版本 %s", a.version)
+	}
+	a.events.Publish("update", info)
+	return info, nil
+}
+
+// DownloadUpdate downloads the named release asset from the last checked
+// release into <dataDir>/updates and returns the local path.
+func (a *App) DownloadUpdate(ctx context.Context, assetName string) (string, error) {
+	info := a.UpdateInfo()
+	if !info.Checked {
+		return "", errors.New("请先检查更新")
+	}
+	assetName = strings.TrimSpace(assetName)
+	var chosen *update.Asset
+	for i := range info.Assets {
+		if info.Assets[i].Name == assetName {
+			chosen = &info.Assets[i]
+			break
+		}
+	}
+	if chosen == nil {
+		return "", fmt.Errorf("更新包 %q 不存在于当前发布中", assetName)
+	}
+	destDir := filepath.Join(a.dataDir, "updates")
+	path, err := update.DownloadAsset(ctx, *chosen, destDir)
+	if err != nil {
+		a.logs.Warnf("[vane] 下载更新包 %s 失败: %v", assetName, err)
+		return "", err
+	}
+	a.logs.Infof("[vane] 更新包已下载: %s", path)
+	return path, nil
+}
+
+// OpenUpdateURL opens the release page or one of its asset URLs in the system
+// browser. Only URLs advertised by the cached release are accepted.
+func (a *App) OpenUpdateURL(rawURL string) error {
+	info := a.UpdateInfo()
+	if !info.Checked {
+		return errors.New("请先检查更新")
+	}
+	rawURL = strings.TrimSpace(rawURL)
+	allowed := rawURL != "" && info.HTMLURL != "" && rawURL == info.HTMLURL
+	if !allowed {
+		for _, asset := range info.Assets {
+			if rawURL != "" && rawURL == asset.DownloadURL {
+				allowed = true
+				break
+			}
+		}
+	}
+	if !allowed {
+		return errors.New("不允许打开该链接")
+	}
+	return platform.OpenURL(rawURL)
+}
+
+// RevealDownloadedFile reveals a previously downloaded update package in the
+// system file manager. Only files inside <dataDir>/updates are allowed.
+func (a *App) RevealDownloadedFile(path string) error {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return errors.New("路径不能为空")
+	}
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	updatesDir, err := filepath.Abs(filepath.Join(a.dataDir, "updates"))
+	if err != nil {
+		return err
+	}
+	rel, err := filepath.Rel(updatesDir, absPath)
+	if err != nil || rel == "." || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+		return errors.New("只能打开更新目录中的文件")
+	}
+	if _, err := os.Stat(absPath); err != nil {
+		return err
+	}
+	return platform.RevealPath(absPath)
+}
+
 // Status is the /api/status payload.
 type Status struct {
-	Version      string            `json:"version"`
-	Platform     string            `json:"platform"`
-	Powered      bool              `json:"powered"`
-	Mode         string            `json:"mode"`
-	Takeover     string            `json:"takeover"`
-	Settings     store.Settings    `json:"settings"`
-	Kernel       mihomo.Status     `json:"kernel"`
-	SmartRouter  SmartRouterStatus `json:"smartRouter"`
-	Traffic      TrafficStatus     `json:"traffic"`
-	SelectedNode string            `json:"selectedNode"`
-	Guard        GuardStatus       `json:"guard"`
-	Tun          TunStatus         `json:"tun"`
-	SystemProxy  SystemProxyStatus `json:"systemProxy"`
-	AutoStart    bool              `json:"autoStart"`
-	RelayPort    int               `json:"relayPort"`
-	DataDir      string            `json:"dataDir"`
+	Version         string            `json:"version"`
+	Platform        string            `json:"platform"`
+	Powered         bool              `json:"powered"`
+	Mode            string            `json:"mode"`
+	Takeover        string            `json:"takeover"`
+	Settings        store.Settings    `json:"settings"`
+	Kernel          mihomo.Status     `json:"kernel"`
+	SmartRouter     SmartRouterStatus `json:"smartRouter"`
+	Traffic         TrafficStatus     `json:"traffic"`
+	SelectedNode    string            `json:"selectedNode"`
+	Guard           GuardStatus       `json:"guard"`
+	Tun             TunStatus         `json:"tun"`
+	SystemProxy     SystemProxyStatus `json:"systemProxy"`
+	AutoStart       bool              `json:"autoStart"`
+	RelayPort       int               `json:"relayPort"`
+	DataDir         string            `json:"dataDir"`
+	UpdateAvailable bool              `json:"updateAvailable"`
+	LatestVersion   string            `json:"latestVersion,omitempty"`
 }
 
 // SmartRouterStatus summarizes the local fallback gateway.
@@ -1984,6 +2134,10 @@ func (a *App) Status(ctx context.Context) Status {
 	st.SystemProxy = SystemProxyStatus{Enabled: s.Takeover == store.TakeoverSystemProxy, Dirty: df != nil}
 	if df != nil {
 		st.SystemProxy.Addr = df.Addr
+	}
+	if ui := a.UpdateInfo(); ui.Checked && ui.HasUpdate {
+		st.UpdateAvailable = true
+		st.LatestVersion = ui.LatestVersion
 	}
 	return st
 }

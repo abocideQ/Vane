@@ -43,6 +43,29 @@ export interface Status {
   autoStart: boolean
   relayPort: number
   dataDir: string
+  updateAvailable?: boolean
+  latestVersion?: string
+}
+
+export interface UpdateAsset {
+  name: string
+  size: number
+  downloadUrl: string
+}
+
+export interface UpdateInfo {
+  currentVersion: string
+  latestVersion: string
+  hasUpdate: boolean
+  releaseName?: string
+  notes?: string
+  publishedAt?: string
+  htmlUrl?: string
+  prerelease?: boolean
+  assets: UpdateAsset[]
+  recommendedAsset?: string
+  checkedAt?: string
+  checked: boolean
 }
 
 export interface UserInfo {

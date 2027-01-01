@@ -22,6 +22,31 @@ func (linuxPlatform) Name() string { return "linux" }
 // HideConsole is a no-op on Linux.
 func HideConsole(cmd *exec.Cmd) {}
 
+func openURL(rawURL string) error {
+	u := strings.TrimSpace(rawURL)
+	if !strings.HasPrefix(strings.ToLower(u), "http://") && !strings.HasPrefix(strings.ToLower(u), "https://") {
+		return errors.New("only http(s) URLs are allowed")
+	}
+	if _, err := exec.LookPath("xdg-open"); err != nil {
+		return errors.New("xdg-open not found; cannot open browser automatically")
+	}
+	return exec.Command("xdg-open", u).Start()
+}
+
+func revealPath(path string) error {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return errors.New("path is empty")
+	}
+	if _, err := os.Stat(path); err != nil {
+		return err
+	}
+	if _, err := exec.LookPath("xdg-open"); err != nil {
+		return errors.New("xdg-open not found; cannot open file manager automatically")
+	}
+	return exec.Command("xdg-open", filepath.Dir(path)).Start()
+}
+
 func trimWorkingSet() {
 	// best-effort: advise the kernel to reclaim pages (madvise MADV_DONTNEED)
 	runtime.GC()

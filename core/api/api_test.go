@@ -28,6 +28,7 @@ import (
 	"vane/core/mode"
 	"vane/core/platform"
 	"vane/core/store"
+	"vane/core/update"
 )
 
 type fakePlatform struct {
@@ -116,6 +117,7 @@ func (f *fakePlatform) IsAutoStart(exe string) bool {
 
 func newTestApp(t *testing.T, fp platform.Platform) *App {
 	t.Helper()
+	t.Setenv("VANE_DISABLE_UPDATE_CHECK", "1")
 	app, err := NewApp(Options{
 		DataDir:    t.TempDir(),
 		MihomoPath: filepath.Join(t.TempDir(), "missing-mihomo-binary"),
@@ -984,6 +986,72 @@ func TestStaticSPAFallback(t *testing.T) {
 	resp.Body.Close()
 	if string(b) != "console.log(1)" {
 		t.Errorf("static asset not served: %q", b)
+	}
+}
+
+func TestUpdateCheckAPI(t *testing.T) {
+	payload := []byte("vane-update-package")
+	var ts *httptest.Server
+	ts = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/acme/Vane/releases/latest":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name":     "v9.9.9",
+				"name":         "Vane v9.9.9",
+				"body":         "测试更新内容",
+				"html_url":     "https://example.com/releases/tag/v9.9.9",
+				"published_at": "2027-01-02T00:00:00Z",
+				"assets": []map[string]any{
+					{"name": "vane-windows-amd64.zip", "size": len(payload), "browser_download_url": ts.URL + "/download/vane-windows-amd64.zip"},
+				},
+			})
+		case "/download/vane-windows-amd64.zip":
+			_, _ = w.Write(payload)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+	t.Setenv("VANE_UPDATE_API_BASE", ts.URL)
+	t.Setenv("VANE_UPDATE_REPO", "acme/Vane")
+	fp := newFakePlatform()
+	app := newTestApp(t, fp)
+	c := newAPIClient(t, app)
+
+	var info update.Info
+	c.mustOK("GET", "/api/update", nil, &info)
+	if info.Checked || info.CurrentVersion != app.Version() {
+		t.Fatalf("unexpected initial update info: %+v", info)
+	}
+	c.mustOK("POST", "/api/update/check", nil, &info)
+	if !info.Checked || !info.HasUpdate || info.LatestVersion != "v9.9.9" {
+		t.Fatalf("unexpected check result: %+v", info)
+	}
+	if info.RecommendedAsset != "vane-windows-amd64.zip" || len(info.Assets) != 1 {
+		t.Fatalf("unexpected assets: %+v", info)
+	}
+	var st Status
+	c.mustOK("GET", "/api/status", nil, &st)
+	if !st.UpdateAvailable || st.LatestVersion != "v9.9.9" {
+		t.Fatalf("status should advertise update: %+v", st)
+	}
+	if code, _ := c.req("POST", "/api/update/open", map[string]string{"url": "https://evil.example/"}); code != http.StatusBadRequest {
+		t.Errorf("unexpected URL should be rejected, got %d", code)
+	}
+	var dl struct {
+		Path  string `json:"path"`
+		Asset string `json:"asset"`
+	}
+	c.mustOK("POST", "/api/update/download", map[string]string{"asset": "vane-windows-amd64.zip"}, &dl)
+	if dl.Asset != "vane-windows-amd64.zip" || !strings.HasPrefix(dl.Path, filepath.Join(app.dataDir, "updates")) {
+		t.Fatalf("unexpected download result: %+v", dl)
+	}
+	data, err := os.ReadFile(dl.Path)
+	if err != nil || string(data) != string(payload) {
+		t.Fatalf("downloaded file mismatch: err=%v data=%q", err, data)
+	}
+	if code, _ := c.req("POST", "/api/update/download", map[string]string{"asset": "../evil"}); code != http.StatusBadGateway && code != http.StatusBadRequest {
+		t.Errorf("unknown asset should fail, got %d", code)
 	}
 }
 

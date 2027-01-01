@@ -61,6 +61,12 @@ type Platform interface {
 // New returns the Platform implementation for the current operating system.
 func New() Platform { return newPlatform() }
 
+// OpenURL opens an http(s) URL with the system default browser.
+func OpenURL(rawURL string) error { return openURL(rawURL) }
+
+// RevealPath shows a downloaded file in the system file manager.
+func RevealPath(path string) error { return revealPath(path) }
+
 // TrimWorkingSet asks the OS to release unused resident pages of the current
 // process (used after destroying the WebView window to minimize tray memory).
 func TrimWorkingSet() { trimWorkingSet() }

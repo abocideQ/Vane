@@ -96,7 +96,7 @@ export default function App() {
             setTraffic({ up: e.data.up || 0, down: e.data.down || 0 })
           } else if (e.type === 'learning') {
             setLearning((prev) => [e.data as LearningEntry, ...prev].slice(0, 150))
-          } else if (['mode', 'power', 'status', 'node', 'override', 'settings', 'takeover'].includes(e.type)) {
+          } else if (['mode', 'power', 'status', 'node', 'override', 'settings', 'takeover', 'update'].includes(e.type)) {
             refreshStatus()
           }
         } catch {
@@ -173,6 +173,12 @@ export default function App() {
                 {!collapsed && <span>{item.label}</span>}
                 {!collapsed && item.key === 'guard' && status && status.guard.enabledPresets + status.guard.customs > 0 && (
                   <span className="ml-auto h-1.5 w-1.5 rounded-full bg-g-green" />
+                )}
+                {item.key === 'settings' && status?.updateAvailable && (
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full bg-g-accent ${collapsed ? 'absolute right-2 top-2' : 'ml-auto'}`}
+                    title={`发现新版本 ${status.latestVersion || ''}`}
+                  />
                 )}
               </button>
             )

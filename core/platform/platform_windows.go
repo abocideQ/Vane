@@ -221,6 +221,27 @@ var (
 	procEmptyWorkingSet = psapiDLL.NewProc("EmptyWorkingSet")
 )
 
+func openURL(rawURL string) error {
+	u := strings.TrimSpace(rawURL)
+	if !strings.HasPrefix(strings.ToLower(u), "http://") && !strings.HasPrefix(strings.ToLower(u), "https://") {
+		return errors.New("only http(s) URLs are allowed")
+	}
+	cmd := exec.Command("rundll32", "url.dll,FileProtocolHandler", u)
+	HideConsole(cmd)
+	return cmd.Start()
+}
+
+func revealPath(path string) error {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return errors.New("path is empty")
+	}
+	if _, err := os.Stat(path); err != nil {
+		return err
+	}
+	return exec.Command("explorer", "/select,", path).Start()
+}
+
 func trimWorkingSet() {
 	if procEmptyWorkingSet.Find() != nil {
 		return
