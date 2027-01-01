@@ -989,8 +989,23 @@ func TestStaticSPAFallback(t *testing.T) {
 	}
 }
 
+func testReleaseAssetName() string {
+	switch runtime.GOOS {
+	case "windows":
+		return "vane-windows-" + runtime.GOARCH + ".zip"
+	case "linux":
+		if strings.HasPrefix(runtime.GOARCH, "arm") || runtime.GOARCH == "aarch64" {
+			return "vane-linux-" + runtime.GOARCH + ".deb"
+		}
+		return "vane-linux-" + runtime.GOARCH + ".AppImage"
+	default:
+		return "vane-" + runtime.GOOS + "-" + runtime.GOARCH + ".tar.gz"
+	}
+}
+
 func TestUpdateCheckAPI(t *testing.T) {
 	payload := []byte("vane-update-package")
+	assetName := testReleaseAssetName()
 	var ts *httptest.Server
 	ts = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -1002,10 +1017,10 @@ func TestUpdateCheckAPI(t *testing.T) {
 				"html_url":     "https://example.com/releases/tag/v9.9.9",
 				"published_at": "2027-01-02T00:00:00Z",
 				"assets": []map[string]any{
-					{"name": "vane-windows-amd64.zip", "size": len(payload), "browser_download_url": ts.URL + "/download/vane-windows-amd64.zip"},
+					{"name": assetName, "size": len(payload), "browser_download_url": ts.URL + "/download/" + assetName},
 				},
 			})
-		case "/download/vane-windows-amd64.zip":
+		case "/download/" + assetName:
 			_, _ = w.Write(payload)
 		default:
 			http.NotFound(w, r)
@@ -1027,7 +1042,7 @@ func TestUpdateCheckAPI(t *testing.T) {
 	if !info.Checked || !info.HasUpdate || info.LatestVersion != "v9.9.9" {
 		t.Fatalf("unexpected check result: %+v", info)
 	}
-	if info.RecommendedAsset != "vane-windows-amd64.zip" || len(info.Assets) != 1 {
+	if info.RecommendedAsset != assetName || len(info.Assets) != 1 {
 		t.Fatalf("unexpected assets: %+v", info)
 	}
 	var st Status
@@ -1042,8 +1057,8 @@ func TestUpdateCheckAPI(t *testing.T) {
 		Path  string `json:"path"`
 		Asset string `json:"asset"`
 	}
-	c.mustOK("POST", "/api/update/download", map[string]string{"asset": "vane-windows-amd64.zip"}, &dl)
-	if dl.Asset != "vane-windows-amd64.zip" || !strings.HasPrefix(dl.Path, filepath.Join(app.dataDir, "updates")) {
+	c.mustOK("POST", "/api/update/download", map[string]string{"asset": assetName}, &dl)
+	if dl.Asset != assetName || !strings.HasPrefix(dl.Path, filepath.Join(app.dataDir, "updates")) {
 		t.Fatalf("unexpected download result: %+v", dl)
 	}
 	data, err := os.ReadFile(dl.Path)
