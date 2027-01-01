@@ -147,6 +147,29 @@ Vane 按以下顺序寻找 mihomo 二进制：`VANE_MIHOMO_PATH` 环境变量 �
 
 地理数据库可放在 `exeDir/geo/`、`exeDir/`、`cwd/geo/` 或 `数据目录/geo/`，首次启动自动复制到 `数据目录/mihomo/`（mihomo 的 `-d` 目录）。
 
+### 从 GitHub Release 下载（无需自行编译）
+
+向仓库推送 `v*` 标签（如 `git tag v0.1.0 && git push origin v0.1.0`）会触发 `.github/workflows/release.yml`，自动构建并上传以下产物到 Release：
+
+- `vane-windows-amd64.zip`：**绿色免安装**，解压后直接双击 `vane-desktop.exe`（GUI 子系统，无终端窗口；`vane-daemon.exe` 保留控制台用于命令行）。包内已含 `mihomo.exe` 与 `geo/`（geosite / geoip / country.mmdb），无需再装其他东西。
+- `vane-linux-amd64.deb` / `vane-linux-arm64.deb`、`vane-linux-{arch}.tar.gz`、`Vane-linux-amd64.AppImage`（详见下方 Linux 安装与桌面图标）。
+- 若只是下载仓库源码 ZIP，则需要按本章自行安装 Go 1.26+ / Node 18+ 并执行前端构建与 Go 编译；`mihomo` 二进制与 `geo/` 数据可从 Release 包中取用或让 mihomo 首次启动自动下载。
+
+### Linux 安装与桌面图标
+
+GitHub Release 会产出 3 种 Linux 包，按使用方式选择：
+
+| 包 | 是否需要安装 | 桌面图标 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `vane-linux-amd64.deb` / `vane-linux-arm64.deb` | 需要 | **安装后自动出现在应用菜单** | 推荐。`sudo apt install ./vane-linux-amd64.deb`；安装器写入 `/usr/share/applications/vane.desktop` 与 `/usr/share/icons/hicolor/256x256/apps/vane.png`，`Exec=vane-desktop`、`Terminal=false`，并从应用菜单启动。卸载：`sudo apt remove vane` |
+| `Vane-linux-amd64.AppImage` | 免安装直接运行 | 需做一次桌面集成 | `chmod +x Vane-linux-amd64.AppImage && ./Vane-linux-amd64.AppImage`；要出现在应用菜单并显示图标，运行 `bash scripts/install-appimage.sh ./Vane-linux-amd64.AppImage`（复制到 `~/.local/bin`、解出 AppDir 内的 `vane.png` 到 hicolor 图标目录并创建 `~/.local/share/applications/vane.desktop`），或安装 AppImageLauncher 后双击集成 |
+| `vane-linux-amd64.tar.gz` / `arm64` | 免安装，解压即用 | 不自动创建 | 解压后运行 `./vane-desktop`；需要菜单图标可按 AppImage 脚本中的方式手动编写 `vane.desktop` 与复制 `assets/icon.png` |
+
+- Linux 桌面版（purego）运行时需要系统提供 **WebKit2GTK 4.1**（Ubuntu 24.04：`sudo apt install libwebkit2gtk-4.1-0`，`.deb` 已声明依赖）；若启动提示缺少库请先安装。
+- AppImage 直接运行需要 FUSE（Ubuntu 24.04：`sudo apt install libfuse2t64`，或临时用 `--appimage-extract-and-run` 参数）。
+- 托盘图标依赖桌面环境的 StatusNotifier/AppIndicator 支持（GNOME 可安装 AppIndicator 扩展）；应用菜单与窗口图标来自包内的 Vane 图标资源，不依赖托盘。
+- `vane-daemon` 是纯命令行无头版：`./vane-daemon --listen 127.0.0.1:17890`，在浏览器打开 `http://127.0.0.1:17890` 即可（无桌面图标概念）。
+
 ### 5. 运行测试
 
 ```bash
